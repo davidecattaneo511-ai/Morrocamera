@@ -1,0 +1,19 @@
+{
+  "name": "Pellicola Segreta",
+  "short_name": "Pellicola",
+  "description": "Fotocamera usa e getta analogica con sviluppo segreto in camera oscura.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0d0d0d",
+  "theme_color": "#0d0d0d",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,230 @@
+import { fal } from '@fal-ai/client';
+import { getPhoto, updatePhoto } from './db';
+import { getRandomPrompt } from './prompts';
+
+export const FAL_API_KEY_STORAGE = 'fal_api_key';
+export const FAL_MODEL_STORAGE = 'fal_model';
+export const FAL_REF_CACHE_STORAGE = 'fal_reference_urls_v1';
+export const DEFAULT_FAL_MODEL = 'fal-ai/flux-pro/kontext/multi';
+
+export const AVAILABLE_MODELS = [
+  {
+    id: 'fal-ai/flux-pro/kontext/multi',
+    label: 'FLUX.1 Kontext [pro] Multi (Consigliato)',
+  },
+  {
+    id: 'fal-ai/flux-pro/kontext/max/multi',
+    label: 'FLUX.1 Kontext [max] Multi',
+  },
+] as const;
+
+const REFERENCE_PATHS = [
+  './references/ref1.jpg',
+  './references/ref2.jpg',
+  './references/ref3.jpg',
+] as const;
+
+/**
+ * Checks window.location.hash for #key=... on app load, persists it to localStorage,
+ * and strips the hash from the URL immediately via history.replaceState.
+ */
+export function initApiKeyFromHash(): string | null {
+  if (typeof window === 'undefined') return null;
+
+  const hash = window.location.hash;
+  if (!hash || !hash.includes('key=')) {
+    return getApiKey();
+  }
+
+  const rawParams = hash.startsWith('#') ? hash.slice(1) : hash;
+  const params = new URLSearchParams(rawParams);
+  const keyFromHash = params.get('key')?.trim();
+
+  if (keyFromHash) {
+    localStorage.setItem(FAL_API_KEY_STORAGE, keyFromHash);
+  }
+
+  // Clean URL hash immediately without reloading
+  window.history.replaceState(
+    null,
+    '',
+    window.location.pathname + window.location.search
+  );
+
+  return getApiKey();
+}
+
+export function getApiKey(): string {
+  return localStorage.getItem(FAL_API_KEY_STORAGE)?.trim() ?? '';
+}
+
+export function setApiKey(key: string): void {
+  const trimmed = key.trim();
+  if (trimmed) {
+    localStorage.setItem(FAL_API_KEY_STORAGE, trimmed);
+  } else {
+    localStorage.removeItem(FAL_API_KEY_STORAGE);
+  }
+}
+
+export function getSelectedModel(): string {
+  return localStorage.getItem(FAL_MODEL_STORAGE)?.trim() || DEFAULT_FAL_MODEL;
+}
+
+export function setSelectedModel(model: string): void {
+  const trimmed = model.trim();
+  if (trimmed) {
+    localStorage.setItem(FAL_MODEL_STORAGE, trimmed);
+  } else {
+    localStorage.setItem(FAL_MODEL_STORAGE, DEFAULT_FAL_MODEL);
+  }
+}
+
+export function clearReferenceCache(): void {
+  localStorage.removeItem(FAL_REF_CACHE_STORAGE);
+}
+
+function dataUrlToFile(dataUrl: string, filename: string): File {
+  const [header, base64Data] = dataUrl.split(',');
+  if (!header || !base64Data) {
+    throw new Error('DataURL non valido');
+  }
+  const mimeMatch = header.match(/data:(.*?);base64/);
+  const mimeType = mimeMatch?.[1] || 'image/jpeg';
+  const binary = atob(base64Data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new File([bytes], filename, { type: mimeType });
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Conversione DataURL fallita'));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Errore FileReader'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function readRefCache(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(FAL_REF_CACHE_STORAGE);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRefCache(cache: Record<string, string>): void {
+  localStorage.setItem(FAL_REF_CACHE_STORAGE, JSON.stringify(cache));
+}
+
+async function ensureReferenceUrls(): Promise<string[]> {
+  const cache = readRefCache();
+  const urls: string[] = [];
+  let cacheUpdated = false;
+
+  for (let i = 0; i < REFERENCE_PATHS.length; i++) {
+    const refPath = REFERENCE_PATHS[i];
+    if (cache[refPath]) {
+      urls.push(cache[refPath]);
+      continue;
+    }
+
+    try {
+      const response = await fetch(refPath, { cache: 'no-cache' });
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!response.ok || !contentType.startsWith('image/')) {
+        continue;
+      }
+
+      const blob = await response.blob();
+      if (blob.size === 0) continue;
+
+      const file = new File([blob], `ref${i + 1}.jpg`, {
+        type: blob.type || 'image/jpeg',
+      });
+      const uploadedUrl = await fal.storage.upload(file);
+      cache[refPath] = uploadedUrl;
+      cacheUpdated = true;
+      urls.push(uploadedUrl);
+    } catch {
+      // Optional reference image absent or unreachable
+    }
+  }
+
+  if (cacheUpdated) {
+    writeRefCache(cache);
+  }
+
+  return urls;
+}
+
+export async function developPhoto(photoId: string): Promise<void> {
+  const photo = await getPhoto(photoId);
+  if (!photo) return;
+
+  const apiKey = getApiKey();
+  if (!apiKey) {
+    await updatePhoto(photoId, { status: 'failed' });
+    return;
+  }
+
+  const prompt = photo.promptUsed || getRandomPrompt();
+  await updatePhoto(photoId, { status: 'processing', promptUsed: prompt });
+
+  try {
+    fal.config({ credentials: apiKey });
+
+    const originalFile = dataUrlToFile(photo.originalDataUrl, `${photo.id}.jpg`);
+    const [userPhotoUrl, refUrls] = await Promise.all([
+      fal.storage.upload(originalFile),
+      ensureReferenceUrls(),
+    ]);
+
+    const model = getSelectedModel();
+    const result = await fal.subscribe(model, {
+      input: {
+        prompt,
+        image_urls: [userPhotoUrl, ...refUrls],
+        safety_tolerance: '6',
+      } as Record<string, unknown>,
+    });
+
+    const data = result.data as {
+      images?: Array<{ url?: string }>;
+      image?: { url?: string };
+    };
+    const resultUrl = data?.images?.[0]?.url ?? data?.image?.url;
+
+    if (!resultUrl) {
+      throw new Error('Nessuna immagine restituita dal modello Fal.ai');
+    }
+
+    const imgResponse = await fetch(resultUrl);
+    if (!imgResponse.ok) {
+      throw new Error(`Errore download risultato (${imgResponse.status})`);
+    }
+    const imgBlob = await imgResponse.blob();
+    const developedDataUrl = await blobToDataUrl(imgBlob);
+
+    await updatePhoto(photoId, {
+      developedDataUrl,
+      status: 'ready',
+      promptUsed: prompt,
+    });
+  } catch (err) {
+    console.error('[Pellicola Segreta] Errore sviluppo:', err);
+    await updatePhoto(photoId, { status: 'failed' });
+  }
+}
