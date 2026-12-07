@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { Camera, SwitchCamera, Upload, AlertCircle } from 'lucide-react';
+import { Camera, SwitchCamera, Upload, AlertCircle, Film } from 'lucide-react';
 import { playShutterSound } from '../lib/shutterAudio';
 
 interface CameraTabProps {
   shotCount: number;
+  maxShots: number;
   onCapture: (dataUrl: string) => void;
+  onOpenDarkroom: () => void;
 }
 
 const MAX_CAPTURE_DIM = 1600;
@@ -36,7 +38,12 @@ function resizeToJpegDataUrl(
   return canvas.toDataURL('image/jpeg', 0.9);
 }
 
-export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
+export function CameraTab({
+  shotCount,
+  maxShots,
+  onCapture,
+  onOpenDarkroom,
+}: CameraTabProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -46,6 +53,8 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [flashKey, setFlashKey] = useState(0);
   const [isCapturing, setIsCapturing] = useState(false);
+
+  const isRollFull = shotCount >= maxShots;
 
   useEffect(() => {
     let cancelled = false;
@@ -57,6 +66,10 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
+      }
+
+      if (isRollFull) {
+        return;
       }
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -103,7 +116,7 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
         streamRef.current = null;
       }
     };
-  }, [facingMode]);
+  }, [facingMode, isRollFull]);
 
   const triggerShutterEffects = () => {
     playShutterSound();
@@ -111,6 +124,7 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
   };
 
   const handleShutterClick = () => {
+    if (isRollFull) return;
     const video = videoRef.current;
     if (!video || !cameraReady || isCapturing || video.videoWidth === 0) return;
 
@@ -131,6 +145,10 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
   };
 
   const handleFileFallback = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isRollFull) {
+      e.target.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -153,7 +171,7 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
     setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'));
   };
 
-  const frameNumber = String(shotCount + 1).padStart(2, '0');
+  const frameNumber = String(Math.min(shotCount + 1, maxShots)).padStart(2, '0');
 
   return (
     <div className="flex flex-col items-center w-full max-w-md mx-auto px-4 pt-3 pb-6 gap-4">
@@ -165,12 +183,35 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
           muted
           autoPlay
           className={`w-full h-full object-cover transition-opacity duration-300 ${
-            cameraReady ? 'opacity-100' : 'opacity-0'
+            cameraReady && !isRollFull ? 'opacity-100' : 'opacity-0'
           } ${facingMode === 'user' ? '-scale-x-100' : ''}`}
         />
 
-        {/* Fallback overlay when live camera unavailable */}
-        {cameraError && (
+        {/* Roll Full Overlay (36/36) */}
+        {isRollFull ? (
+          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-4 bg-[#111111]">
+            <div className="w-14 h-14 rounded-full bg-neutral-900 border border-[#ff7800]/50 flex items-center justify-center text-[#ff7800]">
+              <Film className="w-7 h-7" />
+            </div>
+            <div className="space-y-1.5">
+              <p className="font-mono text-sm uppercase tracking-widest text-[#ff7800]">
+                Rullino Terminato ({shotCount}/{maxShots})
+              </p>
+              <p className="text-xs text-neutral-300 leading-relaxed max-w-xs">
+                Hai raggiunto il limite di {maxShots} foto nel rullino. Elimina uno scatto in
+                Camera Oscura per liberare spazio.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenDarkroom}
+              className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-[#ff7800] hover:bg-[#ff8c24] text-black font-mono font-bold text-xs uppercase tracking-wider transition-colors"
+            >
+              Vai in Camera Oscura
+            </button>
+          </div>
+        ) : cameraError ? (
+          /* Fallback overlay when live camera unavailable */
           <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center gap-4 bg-[#111111]">
             <div className="w-14 h-14 rounded-full bg-neutral-900 border border-neutral-800 flex items-center justify-center text-[#ff7800]">
               <AlertCircle className="w-7 h-7" />
@@ -185,34 +226,32 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
               Scatta o Scegli Foto
             </button>
           </div>
-        )}
-
-        {/* Loading camera state */}
-        {!cameraReady && !cameraError && (
+        ) : !cameraReady ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-neutral-500 font-mono text-xs">
             <Camera className="w-6 h-6 animate-pulse text-[#ff7800]" />
             <span>ATTIVAZIONE MIRINO...</span>
           </div>
-        )}
+        ) : null}
 
         {/* Retro optical viewfinder framing overlays */}
         <div className="pointer-events-none absolute inset-0 p-4 flex flex-col justify-between">
           <div className="flex items-center justify-between">
             <span className="px-2 py-0.5 rounded bg-black/60 backdrop-blur-sm border border-white/10 font-mono text-[11px] tracking-widest text-[#ff7800]">
-              EXP {frameNumber}
+              EXP {frameNumber}/{maxShots}
             </span>
             <span className="px-2 py-0.5 rounded bg-black/60 backdrop-blur-sm border border-white/10 font-mono text-[10px] tracking-widest text-neutral-300">
               GOLD 400 • 35MM
             </span>
           </div>
 
-          {/* Center reticle */}
-          <div className="mx-auto w-14 h-14 relative opacity-55">
-            <span className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-[#ff7800]" />
-            <span className="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-[#ff7800]" />
-            <span className="absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-[#ff7800]" />
-            <span className="absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-[#ff7800]" />
-          </div>
+          {!isRollFull && (
+            <div className="mx-auto w-14 h-14 relative opacity-55">
+              <span className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-[#ff7800]" />
+              <span className="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-[#ff7800]" />
+              <span className="absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-[#ff7800]" />
+              <span className="absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-[#ff7800]" />
+            </div>
+          )}
 
           <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400">
             <span className="px-2 py-0.5 rounded bg-black/55">SVILUPPO SEGRETO</span>
@@ -246,9 +285,10 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
         {/* Native fallback / Upload button */}
         <button
           type="button"
+          disabled={isRollFull}
           onClick={() => fileInputRef.current?.click()}
           title="Carica foto o usa fotocamera nativa"
-          className="flex flex-col items-center gap-1 text-neutral-400 hover:text-white transition-colors"
+          className="flex flex-col items-center gap-1 text-neutral-400 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
         >
           <span className="w-12 h-12 rounded-full bg-[#181818] border border-neutral-800 flex items-center justify-center active:scale-95 transition-transform">
             <Upload className="w-5 h-5" />
@@ -260,7 +300,7 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
         <button
           type="button"
           onClick={handleShutterClick}
-          disabled={!cameraReady || isCapturing}
+          disabled={isRollFull || !cameraReady || isCapturing}
           aria-label="Scatta foto"
           className="group relative w-20 h-20 rounded-full p-1.5 bg-gradient-to-b from-neutral-700 to-neutral-900 border border-neutral-600 shadow-[0_8px_25px_rgba(255,120,0,0.25)] disabled:opacity-40 disabled:cursor-not-allowed active:scale-95 transition-all"
         >
@@ -272,9 +312,10 @@ export function CameraTab({ shotCount, onCapture }: CameraTabProps) {
         {/* Switch Front/Rear Camera */}
         <button
           type="button"
+          disabled={isRollFull}
           onClick={toggleFacing}
           title="Cambia fotocamera"
-          className="flex flex-col items-center gap-1 text-neutral-400 hover:text-white transition-colors"
+          className="flex flex-col items-center gap-1 text-neutral-400 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
         >
           <span className="w-12 h-12 rounded-full bg-[#181818] border border-neutral-800 flex items-center justify-center active:scale-95 transition-transform">
             <SwitchCamera className="w-5 h-5" />

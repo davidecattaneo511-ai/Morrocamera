@@ -1,11 +1,9 @@
 import { useEffect, useState } from 'react';
 import {
   Download,
-  Eye,
   Film,
   Lock,
   RefreshCw,
-  Sparkles,
   Trash2,
   AlertTriangle,
 } from 'lucide-react';
@@ -14,29 +12,9 @@ import { applyKodakGoldFilter } from '../lib/filmFilter';
 
 interface DarkroomTabProps {
   photos: PhotoRecord[];
+  maxShots: number;
   onRetry: (photoId: string) => void;
   onDelete: (photoId: string) => void;
-}
-
-const REVEALED_STORAGE_KEY = 'pellicola_revealed_ids_v1';
-
-function loadRevealedIds(): Set<string> {
-  try {
-    const raw = localStorage.getItem(REVEALED_STORAGE_KEY);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? new Set(parsed as string[]) : new Set();
-  } catch {
-    return new Set();
-  }
-}
-
-function saveRevealedIds(ids: Set<string>): void {
-  try {
-    localStorage.setItem(REVEALED_STORAGE_KEY, JSON.stringify([...ids]));
-  } catch {
-    // Ignore storage errors in restricted contexts
-  }
 }
 
 function formatCountdown(msRemaining: number): string {
@@ -47,9 +25,13 @@ function formatCountdown(msRemaining: number): string {
   return [hours, minutes, seconds].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
-export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
+export function DarkroomTab({
+  photos,
+  maxShots,
+  onRetry,
+  onDelete,
+}: DarkroomTabProps) {
   const [now, setNow] = useState(() => Date.now());
-  const [revealedIds, setRevealedIds] = useState<Set<string>>(() => loadRevealedIds());
   const [filteredImages, setFilteredImages] = useState<Record<string, string>>({});
   const [filteringIds, setFilteringIds] = useState<Record<string, boolean>>({});
 
@@ -61,7 +43,7 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
     return () => clearInterval(interval);
   }, []);
 
-  // Automatically bake Kodak Gold filter for photos already marked as revealed
+  // Automatically bake Kodak Gold filter as soon as revealAt passes and photo is ready
   useEffect(() => {
     photos.forEach((photo) => {
       const unlocked = now >= photo.revealAt;
@@ -69,7 +51,6 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
         unlocked &&
         photo.status === 'ready' &&
         photo.developedDataUrl &&
-        revealedIds.has(photo.id) &&
         !filteredImages[photo.id] &&
         !filteringIds[photo.id]
       ) {
@@ -91,27 +72,7 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
           });
       }
     });
-  }, [photos, now, revealedIds, filteredImages, filteringIds]);
-
-  const handleRevealClick = async (photo: PhotoRecord) => {
-    if (!photo.developedDataUrl) return;
-
-    setFilteringIds((prev) => ({ ...prev, [photo.id]: true }));
-    try {
-      const filtered = await applyKodakGoldFilter(photo.developedDataUrl);
-      setFilteredImages((prev) => ({ ...prev, [photo.id]: filtered }));
-    } catch {
-      setFilteredImages((prev) => ({ ...prev, [photo.id]: photo.developedDataUrl! }));
-    } finally {
-      setFilteringIds((prev) => ({ ...prev, [photo.id]: false }));
-      setRevealedIds((prev) => {
-        const next = new Set(prev);
-        next.add(photo.id);
-        saveRevealedIds(next);
-        return next;
-      });
-    }
-  };
+  }, [photos, now, filteredImages, filteringIds]);
 
   const handleDownload = (photo: PhotoRecord, expNumber: string) => {
     const src = filteredImages[photo.id] || photo.developedDataUrl;
@@ -132,11 +93,11 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
         </div>
         <div className="space-y-1.5">
           <h2 className="font-mono text-sm uppercase tracking-widest text-neutral-200">
-            Rullino Vuoto
+            Rullino Vuoto (0/{maxShots})
           </h2>
           <p className="text-xs text-neutral-500 leading-relaxed">
             Torna nella scheda Fotocamera per scattare la prima foto. Ogni scatto maturerà in
-            Camera Oscura prima di poter essere rivelato.
+            Camera Oscura e si rivelerà gradualmente come una Polaroid.
           </p>
         </div>
       </div>
@@ -149,7 +110,7 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
         <div className="flex items-center gap-2">
           <span className="w-2 h-2 rounded-full bg-[#ff7800] animate-pulse" />
           <span className="font-mono text-xs uppercase tracking-widest text-neutral-400">
-            Archivio Negativi ({photos.length})
+            Archivio Negativi ({photos.length}/{maxShots})
           </span>
         </div>
         <span className="font-mono text-[11px] text-neutral-500">KODAK GOLD 200</span>
@@ -162,9 +123,9 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
           const isLocked = remainingMs > 0;
           const isFailed = photo.status === 'failed';
           const isReady = photo.status === 'ready' && Boolean(photo.developedDataUrl);
-          const isRevealed = !isLocked && isReady && revealedIds.has(photo.id);
-          const isFiltering = Boolean(filteringIds[photo.id]);
           const displayImage = filteredImages[photo.id];
+          const isPolaroidReady = !isLocked && isReady && Boolean(displayImage);
+          const attemptLabel = `tentativo ${photo.attempts ?? 1}/3`;
 
           return (
             <article
@@ -197,12 +158,20 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
 
               {/* Frame Viewport */}
               <div className="relative aspect-[3/4] w-full bg-[#090909] overflow-hidden">
-                {isRevealed && displayImage ? (
-                  <img
-                    src={displayImage}
-                    alt={`Pellicola EXP ${expNumber}`}
-                    className="w-full h-full object-cover animate-film-reveal"
-                  />
+                {isPolaroidReady ? (
+                  /* Polaroid base layer + gradual chemical opacity fade-in */
+                  <div className="relative w-full h-full bg-[#11100e]">
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <span className="font-mono text-[10px] uppercase tracking-widest text-neutral-700">
+                        Emulsione Polaroid...
+                      </span>
+                    </div>
+                    <img
+                      src={displayImage}
+                      alt={`Pellicola EXP ${expNumber}`}
+                      className="relative z-10 w-full h-full object-cover animate-polaroid-develop"
+                    />
+                  </div>
                 ) : (
                   /* Heavily blurred darkroom negative preview — NEVER exposes developedDataUrl before revealAt */
                   <div className="relative w-full h-full">
@@ -259,36 +228,20 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
                             <span className="font-mono text-[11px] text-neutral-300">
                               {photo.status === 'ready'
                                 ? 'Pronto per la rivelazione'
-                                : 'Sviluppo chimico in corso...'}
+                                : `Sviluppo chimico (${attemptLabel})...`}
                             </span>
                           </div>
                         </>
-                      ) : !isReady ? (
+                      ) : (
                         <>
                           <div className="w-11 h-11 rounded-full bg-black/60 border border-[#ff7800]/40 flex items-center justify-center text-[#ff7800]">
                             <RefreshCw className="w-5 h-5 animate-spin" />
                           </div>
                           <p className="font-mono text-xs uppercase tracking-wider text-neutral-200">
-                            Sviluppo chimico in corso...
+                            {isReady
+                              ? 'Stampa Polaroid in corso...'
+                              : `Sviluppo chimico (${attemptLabel})...`}
                           </p>
-                        </>
-                      ) : (
-                        <>
-                          <div className="w-12 h-12 rounded-full bg-[#ff7800]/20 border border-[#ff7800]/60 flex items-center justify-center text-[#ff7800]">
-                            <Sparkles className="w-6 h-6" />
-                          </div>
-                          <p className="font-mono text-xs uppercase tracking-widest text-neutral-200">
-                            Negativo Sviluppato
-                          </p>
-                          <button
-                            type="button"
-                            disabled={isFiltering}
-                            onClick={() => handleRevealClick(photo)}
-                            className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-[#ff7800] hover:bg-[#ff8c24] text-black font-mono font-bold text-xs uppercase tracking-widest shadow-[0_0_25px_rgba(255,120,0,0.4)] active:scale-95 transition-all disabled:opacity-60"
-                          >
-                            <Eye className="w-4 h-4" />
-                            {isFiltering ? 'Stampa in corso...' : 'RIVELA FOTO'}
-                          </button>
                         </>
                       )}
                     </div>
@@ -298,7 +251,7 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
 
               {/* Bottom Film Sprocket & Action Bar */}
               <div className="px-3 py-2.5 bg-[#0a0a0a] border-t border-neutral-800/80 flex items-center justify-between gap-2">
-                {isRevealed ? (
+                {isPolaroidReady ? (
                   <button
                     type="button"
                     onClick={() => handleDownload(photo, expNumber)}

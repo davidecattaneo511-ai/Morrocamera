@@ -5,7 +5,12 @@ import { getRandomPrompt } from './prompts';
 export const FAL_API_KEY_STORAGE = 'fal_api_key';
 export const FAL_MODEL_STORAGE = 'fal_model';
 export const FAL_REF_CACHE_STORAGE = 'fal_reference_urls_v1';
+export const FAL_ONLINE_REF_CACHE_STORAGE = 'fal_online_ref_urls_v1';
 export const DEFAULT_FAL_MODEL = 'fal-ai/flux-pro/kontext/multi';
+
+const MAX_DEV_ATTEMPTS = 3;
+const VISION_CHECK_ENDPOINT = 'openrouter/router/vision';
+const VISION_CHECK_MODEL = 'google/gemini-2.5-flash';
 
 export const AVAILABLE_MODELS = [
   {
@@ -22,6 +27,18 @@ const REFERENCE_PATHS = [
   './references/ref1.jpg',
   './references/ref2.jpg',
   './references/ref3.jpg',
+] as const;
+
+const SUPPORTED_ASPECT_RATIOS = [
+  { label: '21:9', value: 21 / 9 },
+  { label: '16:9', value: 16 / 9 },
+  { label: '3:2', value: 3 / 2 },
+  { label: '4:3', value: 4 / 3 },
+  { label: '1:1', value: 1 },
+  { label: '3:4', value: 3 / 4 },
+  { label: '2:3', value: 2 / 3 },
+  { label: '9:16', value: 9 / 16 },
+  { label: '9:21', value: 9 / 21 },
 ] as const;
 
 function safeGetStorage(key: string): string | null {
@@ -50,25 +67,21 @@ function safeRemoveStorage(key: string): void {
 
 export function normalizeApiKey(raw: string): string {
   let cleaned = raw.trim();
-  // Strip accidental surrounding quotes
   if (
     (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
     (cleaned.startsWith("'") && cleaned.endsWith("'"))
   ) {
     cleaned = cleaned.slice(1, -1).trim();
   }
-  // Strip accidental FAL_KEY= prefix
   if (/^FAL_KEY\s*=/i.test(cleaned)) {
     cleaned = cleaned.replace(/^FAL_KEY\s*=\s*/i, '').trim();
   }
-  // Strip quotes again if they followed FAL_KEY="..."
   if (
     (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
     (cleaned.startsWith("'") && cleaned.endsWith("'"))
   ) {
     cleaned = cleaned.slice(1, -1).trim();
   }
-  // Strip accidental "Key " or "Bearer " auth header prefix
   if (/^(Key|Bearer)\s+/i.test(cleaned)) {
     cleaned = cleaned.replace(/^(Key|Bearer)\s+/i, '').trim();
   }
@@ -95,7 +108,6 @@ export function initApiKeyFromHash(): string | null {
     safeSetStorage(FAL_API_KEY_STORAGE, keyFromHash);
   }
 
-  // Clean URL hash immediately without reloading
   try {
     window.history.replaceState(
       null,
@@ -137,6 +149,7 @@ export function setSelectedModel(model: string): void {
 
 export function clearReferenceCache(): void {
   safeRemoveStorage(FAL_REF_CACHE_STORAGE);
+  safeRemoveStorage(FAL_ONLINE_REF_CACHE_STORAGE);
 }
 
 function dataUrlToFile(dataUrl: string, filename: string): File {
@@ -169,9 +182,42 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-function readRefCache(): Record<string, string> {
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    if (!src.startsWith('data:') && !src.startsWith('blob:')) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Impossibile leggere dimensioni immagine'));
+    img.src = src;
+  });
+}
+
+async function getClosestAspectRatio(
+  dataUrl: string
+): Promise<{ aspectRatio: string; numericRatio: number }> {
   try {
-    const raw = localStorage.getItem(FAL_REF_CACHE_STORAGE);
+    const img = await loadImageElement(dataUrl);
+    const ratio = img.naturalWidth / Math.max(1, img.naturalHeight);
+    let best: (typeof SUPPORTED_ASPECT_RATIOS)[number] = SUPPORTED_ASPECT_RATIOS[5]; // 3:4
+    let minDiff = Infinity;
+    for (const candidate of SUPPORTED_ASPECT_RATIOS) {
+      const diff = Math.abs(candidate.value - ratio);
+      if (diff < minDiff) {
+        minDiff = diff;
+        best = candidate;
+      }
+    }
+    return { aspectRatio: best.label, numericRatio: ratio };
+  } catch {
+    return { aspectRatio: '3:4', numericRatio: 0.75 };
+  }
+}
+
+function readCacheMap(storageKey: string): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
@@ -180,12 +226,12 @@ function readRefCache(): Record<string, string> {
   }
 }
 
-function writeRefCache(cache: Record<string, string>): void {
-  safeSetStorage(FAL_REF_CACHE_STORAGE, JSON.stringify(cache));
+function writeCacheMap(storageKey: string, cache: Record<string, string>): void {
+  safeSetStorage(storageKey, JSON.stringify(cache));
 }
 
-async function ensureReferenceUrls(): Promise<string[]> {
-  const cache = readRefCache();
+async function fetchLocalReferenceUrls(): Promise<string[]> {
+  const cache = readCacheMap(FAL_REF_CACHE_STORAGE);
   const urls: string[] = [];
   let cacheUpdated = false;
 
@@ -214,15 +260,359 @@ async function ensureReferenceUrls(): Promise<string[]> {
       cacheUpdated = true;
       urls.push(uploadedUrl);
     } catch {
-      // Optional reference image absent or unreachable
+      // Optional local reference absent or unreachable
     }
   }
 
   if (cacheUpdated) {
-    writeRefCache(cache);
+    writeCacheMap(FAL_REF_CACHE_STORAGE, cache);
   }
 
   return urls;
+}
+
+/**
+ * Searches Wikimedia Commons and Wikipedia CORS APIs for clean reference portraits
+ * of Michele Morrone when local references are insufficient or during quality retries.
+ */
+async function fetchOnlineMicheleMorroneRefs(maxNeeded: number): Promise<string[]> {
+  if (maxNeeded <= 0) return [];
+
+  const onlineCache = readCacheMap(FAL_ONLINE_REF_CACHE_STORAGE);
+  const candidateImageUrls: string[] = [];
+
+  // 1. Wikimedia Commons Category query (CORS-enabled with origin=*)
+  try {
+    const commonsApi =
+      'https://commons.wikimedia.org/w/api.php?action=query&generator=categorymembers&gcmtitle=Category:Michele_Morrone&gcmtype=file&gcmlimit=10&prop=imageinfo&iiprop=url|mime|size&format=json&origin=*';
+    const res = await fetch(commonsApi);
+    if (res.ok) {
+      const data = (await res.json()) as {
+        query?: {
+          pages?: Record<
+            string,
+            {
+              title?: string;
+              imageinfo?: Array<{
+                url?: string;
+                mime?: string;
+                width?: number;
+                height?: number;
+              }>;
+            }
+          >;
+        };
+      };
+      const pages = Object.values(data.query?.pages ?? {});
+      // Prefer portrait/interview photos over song covers or logos
+      pages.sort((a, b) => {
+        const score = (title = '') =>
+          /Feel_It|logo|cover|signature/i.test(title) ? 1 : 0;
+        return score(a.title) - score(b.title);
+      });
+
+      for (const page of pages) {
+        const info = page.imageinfo?.[0];
+        if (
+          info?.url &&
+          info.mime &&
+          /^image\/(jpeg|png|webp)$/i.test(info.mime) &&
+          (info.width ?? 0) >= 300 &&
+          (info.height ?? 0) >= 300
+        ) {
+          candidateImageUrls.push(info.url);
+        }
+      }
+    }
+  } catch {
+    // Continue to Wikipedia summary fallback
+  }
+
+  // 2. Wikipedia REST summary fallback
+  try {
+    const wikiRes = await fetch(
+      'https://en.wikipedia.org/api/rest_v1/page/summary/Michele_Morrone'
+    );
+    if (wikiRes.ok) {
+      const summary = (await wikiRes.json()) as {
+        originalimage?: { source?: string };
+        thumbnail?: { source?: string };
+      };
+      const wikiImg = summary.originalimage?.source || summary.thumbnail?.source;
+      if (wikiImg && !candidateImageUrls.includes(wikiImg)) {
+        candidateImageUrls.push(wikiImg);
+      }
+    }
+  } catch {
+    // Ignore fallback failure
+  }
+
+  const uploadedUrls: string[] = [];
+  let cacheUpdated = false;
+
+  for (const sourceUrl of candidateImageUrls) {
+    if (uploadedUrls.length >= maxNeeded) break;
+
+    if (onlineCache[sourceUrl]) {
+      uploadedUrls.push(onlineCache[sourceUrl]);
+      continue;
+    }
+
+    try {
+      const imgRes = await fetch(sourceUrl);
+      const mime = imgRes.headers.get('content-type') ?? '';
+      if (!imgRes.ok || !mime.startsWith('image/')) continue;
+      const blob = await imgRes.blob();
+      if (blob.size < 5000) continue;
+
+      const file = new File([blob], `online-ref-${uploadedUrls.length + 1}.jpg`, {
+        type: blob.type || 'image/jpeg',
+      });
+      const falUrl = await fal.storage.upload(file);
+      onlineCache[sourceUrl] = falUrl;
+      cacheUpdated = true;
+      uploadedUrls.push(falUrl);
+    } catch {
+      // If browser fetch blocked, skip to next candidate
+    }
+  }
+
+  if (cacheUpdated) {
+    writeCacheMap(FAL_ONLINE_REF_CACHE_STORAGE, onlineCache);
+  }
+
+  return uploadedUrls;
+}
+
+async function ensureReferenceUrls(forceOnlineSearch = false): Promise<string[]> {
+  const localUrls = await fetchLocalReferenceUrls();
+
+  if (localUrls.length >= 3 && !forceOnlineSearch) {
+    return localUrls.slice(0, 3);
+  }
+
+  const needed = forceOnlineSearch ? Math.max(2, 3 - localUrls.length) : 3 - localUrls.length;
+  const onlineUrls = await fetchOnlineMicheleMorroneRefs(needed);
+
+  const combined = [...localUrls];
+  for (const url of onlineUrls) {
+    if (!combined.includes(url)) {
+      combined.push(url);
+    }
+  }
+  return combined.slice(0, 3);
+}
+
+interface QualityCheckResult {
+  passed: boolean;
+  hardFailure: boolean;
+  reason?: string;
+}
+
+/**
+ * Stage A: Fast local canvas analysis checking for black/empty safety frames,
+ * extreme aspect distortion, or rectangular split-screen / collage dividers.
+ */
+async function inspectCanvasQuality(
+  developedDataUrl: string,
+  expectedRatio: number
+): Promise<QualityCheckResult> {
+  try {
+    const img = await loadImageElement(developedDataUrl);
+    const w = 240;
+    const h = Math.max(80, Math.round((img.naturalHeight / Math.max(1, img.naturalWidth)) * w));
+
+    const ratio = img.naturalWidth / Math.max(1, img.naturalHeight);
+    if (Math.abs(ratio - expectedRatio) > 0.45) {
+      return {
+        passed: false,
+        hardFailure: true,
+        reason: 'Proporzioni immagine alterate (possibile collage)',
+      };
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { passed: true, hardFailure: false };
+
+    ctx.drawImage(img, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+
+    // 1. Check mean brightness (catch black safety-checker output)
+    let lumSum = 0;
+    const pixelCount = w * h;
+    for (let i = 0; i < data.length; i += 4) {
+      lumSum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    }
+    if (lumSum / pixelCount < 5) {
+      return {
+        passed: false,
+        hardFailure: true,
+        reason: 'Immagine risultante nera o vuota',
+      };
+    }
+
+    // 2. Detect vertical split-screen seams / solid borders at 1/2, 1/3, 2/3
+    const checkVerticalSeam = (colX: number): boolean => {
+      if (colX <= 2 || colX >= w - 3) return false;
+      let jumpCount = 0;
+      let uniformStripCount = 0;
+      let prevR = data[colX * 4];
+      let prevG = data[colX * 4 + 1];
+      let prevB = data[colX * 4 + 2];
+
+      for (let y = 0; y < h; y++) {
+        const idxL = (y * w + (colX - 2)) * 4;
+        const idxC = (y * w + colX) * 4;
+        const idxR = (y * w + (colX + 2)) * 4;
+
+        const diffAcross =
+          (Math.abs(data[idxL] - data[idxR]) +
+            Math.abs(data[idxL + 1] - data[idxR + 1]) +
+            Math.abs(data[idxL + 2] - data[idxR + 2])) /
+          3;
+        if (diffAcross > 45) jumpCount++;
+
+        const selfDiff =
+          (Math.abs(data[idxC] - prevR) +
+            Math.abs(data[idxC + 1] - prevG) +
+            Math.abs(data[idxC + 2] - prevB)) /
+          3;
+        if (selfDiff < 3) uniformStripCount++;
+        prevR = data[idxC];
+        prevG = data[idxC + 1];
+        prevB = data[idxC + 2];
+      }
+
+      return jumpCount / h > 0.88 || uniformStripCount / h > 0.94;
+    };
+
+    const checkHorizontalSeam = (rowY: number): boolean => {
+      if (rowY <= 2 || rowY >= h - 3) return false;
+      let jumpCount = 0;
+      let uniformStripCount = 0;
+      let prevR = data[(rowY * w) * 4];
+      let prevG = data[(rowY * w) * 4 + 1];
+      let prevB = data[(rowY * w) * 4 + 2];
+
+      for (let x = 0; x < w; x++) {
+        const idxT = ((rowY - 2) * w + x) * 4;
+        const idxC = (rowY * w + x) * 4;
+        const idxB = ((rowY + 2) * w + x) * 4;
+
+        const diffAcross =
+          (Math.abs(data[idxT] - data[idxB]) +
+            Math.abs(data[idxT + 1] - data[idxB + 1]) +
+            Math.abs(data[idxT + 2] - data[idxB + 2])) /
+          3;
+        if (diffAcross > 45) jumpCount++;
+
+        const selfDiff =
+          (Math.abs(data[idxC] - prevR) +
+            Math.abs(data[idxC + 1] - prevG) +
+            Math.abs(data[idxC + 2] - prevB)) /
+          3;
+        if (selfDiff < 3) uniformStripCount++;
+        prevR = data[idxC];
+        prevG = data[idxC + 1];
+        prevB = data[idxC + 2];
+      }
+
+      return jumpCount / w > 0.88 || uniformStripCount / w > 0.94;
+    };
+
+    for (const frac of [0.5, 0.333, 0.667]) {
+      const cx = Math.round(w * frac);
+      for (let dx = -2; dx <= 2; dx++) {
+        if (checkVerticalSeam(cx + dx)) {
+          return {
+            passed: false,
+            hardFailure: true,
+            reason: 'Rilevato split-screen o collage verticale',
+          };
+        }
+      }
+      const cy = Math.round(h * frac);
+      for (let dy = -2; dy <= 2; dy++) {
+        if (checkHorizontalSeam(cy + dy)) {
+          return {
+            passed: false,
+            hardFailure: true,
+            reason: 'Rilevato split-screen o collage orizzontale',
+          };
+        }
+      }
+    }
+
+    return { passed: true, hardFailure: false };
+  } catch {
+    return { passed: true, hardFailure: false };
+  }
+}
+
+/**
+ * Stage B: AI Vision QA check via Fal's OpenRouter Vision endpoint to ensure
+ * single continuous frame (no collage), natural proportions/interaction, and preserved original faces.
+ */
+async function runVisionQualityCheck(
+  userPhotoUrl: string,
+  resultUrl: string,
+  refUrl?: string
+): Promise<QualityCheckResult> {
+  try {
+    const images = refUrl
+      ? [userPhotoUrl, resultUrl, refUrl]
+      : [userPhotoUrl, resultUrl];
+
+    const qaPrompt = [
+      'You are a strict photo quality inspector.',
+      'Image 1 is the original scene.',
+      'Image 2 is the edited result.',
+      refUrl ? 'Image 3 is the reference portrait of the man who had to be added.' : '',
+      'Check ALL of the following criteria for Image 2:',
+      '1) Image 2 MUST be ONE single continuous uncropped photograph — NOT a collage, NOT a split-screen, NOT a grid of rectangles.',
+      '2) The added man MUST appear ONLY ONCE (not duplicated), with realistic human body proportions and realistic lighting matching the scene.',
+      '3) If Image 1 had people, he should be placed naturally beside them (e.g. posing or hand on shoulder) and the original people faces from Image 1 MUST remain preserved and recognizable.',
+      '4) If Image 1 was an empty space, he should be placed realistically inside the environment.',
+      'Reply ONLY with compact JSON: {"pass": true, "reason": "ok"} or {"pass": false, "reason": "short issue"}',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const qaResult = await fal.subscribe(VISION_CHECK_ENDPOINT, {
+      input: {
+        model: VISION_CHECK_MODEL,
+        image_urls: images,
+        prompt: qaPrompt,
+        max_tokens: 160,
+      },
+    });
+
+    const rawText = (qaResult.data as { output?: string })?.output ?? '';
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      return { passed: true, hardFailure: false };
+    }
+
+    const parsed = JSON.parse(jsonMatch[0]) as {
+      pass?: boolean;
+      reason?: string;
+    };
+    if (parsed.pass === false) {
+      return {
+        passed: false,
+        hardFailure: false,
+        reason: parsed.reason || 'Controllo qualità visivo non superato',
+      };
+    }
+
+    return { passed: true, hardFailure: false };
+  } catch (err) {
+    console.warn('[Pellicola Segreta] Controllo VLM saltato:', err);
+    return { passed: true, hardFailure: false };
+  }
 }
 
 export function formatFalError(err: unknown): string {
@@ -325,10 +715,11 @@ export async function developPhoto(photoId: string): Promise<void> {
     return;
   }
 
-  const prompt = photo.promptUsed || getRandomPrompt();
+  let currentPrompt = photo.promptUsed || getRandomPrompt();
   await updatePhoto(photoId, {
     status: 'processing',
-    promptUsed: prompt,
+    promptUsed: currentPrompt,
+    attempts: 1,
     errorMessage: undefined,
   });
 
@@ -339,43 +730,117 @@ export async function developPhoto(photoId: string): Promise<void> {
     });
 
     const originalFile = dataUrlToFile(photo.originalDataUrl, `${photo.id}.jpg`);
-    const [userPhotoUrl, refUrls] = await Promise.all([
-      fal.storage.upload(originalFile),
-      ensureReferenceUrls(),
-    ]);
+    const [{ aspectRatio, numericRatio }, userPhotoUrl, initialRefs] =
+      await Promise.all([
+        getClosestAspectRatio(photo.originalDataUrl),
+        fal.storage.upload(originalFile),
+        ensureReferenceUrls(false),
+      ]);
 
     const model = getSelectedModel();
-    const result = await fal.subscribe(model, {
-      input: {
-        prompt,
-        image_urls: [userPhotoUrl, ...refUrls],
-        safety_tolerance: '6',
-      } as Record<string, unknown>,
-    });
+    let activeRefs = initialRefs;
+    let lastValidDataUrl: string | null = null;
+    let lastCheckReason = '';
 
-    const data = result.data as {
-      images?: Array<{ url?: string }>;
-      image?: { url?: string };
-    };
-    const resultUrl = data?.images?.[0]?.url ?? data?.image?.url;
+    for (let attempt = 1; attempt <= MAX_DEV_ATTEMPTS; attempt++) {
+      if (attempt > 1) {
+        currentPrompt = getRandomPrompt(currentPrompt);
+        // Enrich references via online Michele Morrone lookup on retry
+        const enrichedRefs = await ensureReferenceUrls(true);
+        if (enrichedRefs.length > 0) {
+          activeRefs = enrichedRefs;
+        }
+      }
 
-    if (!resultUrl) {
-      throw new Error('Nessuna immagine restituita dal modello Fal.ai');
+      await updatePhoto(photoId, {
+        status: 'processing',
+        attempts: attempt,
+        promptUsed: currentPrompt,
+      });
+
+      const result = await fal.subscribe(model, {
+        input: {
+          prompt: currentPrompt,
+          image_urls: [userPhotoUrl, ...activeRefs],
+          aspect_ratio: aspectRatio,
+          safety_tolerance: '6',
+        } as Record<string, unknown>,
+      });
+
+      const data = result.data as {
+        images?: Array<{ url?: string }>;
+        image?: { url?: string };
+      };
+      const resultUrl = data?.images?.[0]?.url ?? data?.image?.url;
+
+      if (!resultUrl) {
+        lastCheckReason = 'Nessuna immagine restituita dal modello Fal.ai';
+        continue;
+      }
+
+      const imgResponse = await fetch(resultUrl);
+      if (!imgResponse.ok) {
+        lastCheckReason = `Errore download risultato (${imgResponse.status})`;
+        continue;
+      }
+
+      const imgBlob = await imgResponse.blob();
+      const developedDataUrl = await blobToDataUrl(imgBlob);
+
+      // Output check Stage A (canvas sanity + collage detector)
+      const canvasCheck = await inspectCanvasQuality(developedDataUrl, numericRatio);
+      if (!canvasCheck.passed) {
+        lastCheckReason = canvasCheck.reason ?? 'Controllo immagine fallito';
+        console.warn(
+          `[Pellicola Segreta] Tentativo ${attempt}/${MAX_DEV_ATTEMPTS} scartato (canvas): ${lastCheckReason}`
+        );
+        continue;
+      }
+
+      // Valid non-black, non-split-collage frame
+      lastValidDataUrl = developedDataUrl;
+
+      // Output check Stage B (AI Vision quality check)
+      const visionCheck = await runVisionQualityCheck(
+        userPhotoUrl,
+        resultUrl,
+        activeRefs[0]
+      );
+      if (visionCheck.passed) {
+        await updatePhoto(photoId, {
+          developedDataUrl,
+          status: 'ready',
+          promptUsed: currentPrompt,
+          attempts: attempt,
+          errorMessage: undefined,
+        });
+        return;
+      }
+
+      lastCheckReason = visionCheck.reason ?? 'Controllo qualità visivo non superato';
+      console.warn(
+        `[Pellicola Segreta] Tentativo ${attempt}/${MAX_DEV_ATTEMPTS} scartato (vision): ${lastCheckReason}`
+      );
     }
 
-    const imgResponse = await fetch(resultUrl);
-    if (!imgResponse.ok) {
-      throw new Error(`Errore download risultato (${imgResponse.status})`);
+    // After MAX_DEV_ATTEMPTS: keep last structurally valid photo if available, otherwise mark failed
+    if (lastValidDataUrl) {
+      await updatePhoto(photoId, {
+        developedDataUrl: lastValidDataUrl,
+        status: 'ready',
+        promptUsed: currentPrompt,
+        attempts: MAX_DEV_ATTEMPTS,
+        errorMessage: undefined,
+      });
+    } else {
+      await updatePhoto(photoId, {
+        status: 'failed',
+        attempts: MAX_DEV_ATTEMPTS,
+        errorMessage:
+          lastCheckReason ||
+          'Impossibile ottenere una foto valida dopo 3 tentativi.',
+      });
     }
-    const imgBlob = await imgResponse.blob();
-    const developedDataUrl = await blobToDataUrl(imgBlob);
-
-    await updatePhoto(photoId, {
-      developedDataUrl,
-      status: 'ready',
-      promptUsed: prompt,
-      errorMessage: undefined,
-    });
   } catch (err) {
     console.error('[Pellicola Segreta] Errore sviluppo:', err);
     await updatePhoto(photoId, {

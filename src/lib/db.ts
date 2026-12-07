@@ -1,3 +1,5 @@
+export const MAX_ROLL_PHOTOS = 36;
+
 export type PhotoStatus = 'processing' | 'ready' | 'failed';
 
 export interface PhotoRecord {
@@ -9,6 +11,7 @@ export interface PhotoRecord {
   revealAt: number;
   promptUsed: string;
   errorMessage?: string;
+  attempts?: number;
 }
 
 const DB_NAME = 'pellicola-segreta-db';

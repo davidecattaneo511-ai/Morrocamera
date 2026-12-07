@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Camera, Film, Settings } from 'lucide-react';
 import {
+  MAX_ROLL_PHOTOS,
   PHOTOS_CHANGED_EVENT,
   deletePhoto,
   getAllPhotos,
@@ -19,7 +20,7 @@ import { SettingsModal } from './components/SettingsModal';
 
 type ActiveTab = 'camera' | 'darkroom';
 
-const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+const THIRTY_SECONDS_MS = 30 * 1000;
 const FIVE_SECONDS_MS = 5 * 1000;
 
 export function App() {
@@ -55,11 +56,17 @@ export function App() {
     setToastMessage(msg);
     setTimeout(() => {
       setToastMessage((current) => (current === msg ? null : current));
-    }, 3000);
+    }, 3200);
   }, []);
 
   const handleCapture = useCallback(
     async (originalDataUrl: string) => {
+      const currentPhotos = await getAllPhotos();
+      if (currentPhotos.length >= MAX_ROLL_PHOTOS) {
+        showToast(`Rullino completo (${MAX_ROLL_PHOTOS}/${MAX_ROLL_PHOTOS}): libera uno scatto!`);
+        return;
+      }
+
       const now = Date.now();
       const id =
         typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -72,14 +79,15 @@ export function App() {
         developedDataUrl: null,
         status: 'processing',
         createdAt: now,
-        revealAt: now + (testMode5s ? FIVE_SECONDS_MS : TWELVE_HOURS_MS),
+        revealAt: now + (testMode5s ? FIVE_SECONDS_MS : THIRTY_SECONDS_MS),
         promptUsed: getRandomPrompt(),
+        attempts: 1,
       };
 
       await savePhoto(record);
       showToast('Scatto inviato in Camera Oscura!');
 
-      // Run AI development asynchronously in the background
+      // Run AI development + output check + up to 3x auto-retry asynchronously
       void developPhoto(id);
     },
     [testMode5s, showToast]
@@ -134,6 +142,7 @@ export function App() {
               type="button"
               role="switch"
               aria-checked={testMode5s}
+              title={testMode5s ? 'Timer sviluppo rapido: 5s' : 'Timer sviluppo standard: 30s'}
               onClick={() => setTestMode5s((prev) => !prev)}
               className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-full border text-[11px] font-mono transition-all ${
                 testMode5s
@@ -146,7 +155,7 @@ export function App() {
                   testMode5s ? 'bg-[#ff7800]' : 'bg-neutral-600'
                 }`}
               />
-              <span>Test 5s</span>
+              <span>{testMode5s ? 'Test 5s' : '30s'}</span>
             </button>
 
             <button
@@ -171,10 +180,16 @@ export function App() {
       {/* Main Content */}
       <main className="flex-1 pb-20">
         {activeTab === 'camera' ? (
-          <CameraTab shotCount={photos.length} onCapture={handleCapture} />
+          <CameraTab
+            shotCount={photos.length}
+            maxShots={MAX_ROLL_PHOTOS}
+            onCapture={handleCapture}
+            onOpenDarkroom={() => setActiveTab('darkroom')}
+          />
         ) : (
           <DarkroomTab
             photos={photos}
+            maxShots={MAX_ROLL_PHOTOS}
             onRetry={handleRetry}
             onDelete={handleDelete}
           />
@@ -222,7 +237,7 @@ export function App() {
               <Film className="w-5 h-5" />
               {photos.length > 0 && (
                 <span
-                  className={`absolute -top-1.5 -right-3 min-w-[18px] h-[18px] px-1 rounded-full font-mono text-[10px] font-bold flex items-center justify-center ${
+                  className={`absolute -top-1.5 -right-4 min-w-[20px] h-[18px] px-1 rounded-full font-mono text-[10px] font-bold flex items-center justify-center ${
                     readyToRevealCount > 0
                       ? 'bg-[#ff7800] text-black'
                       : 'bg-neutral-800 text-neutral-300'
