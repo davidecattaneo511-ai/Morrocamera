@@ -14,20 +14,24 @@ const VISION_CHECK_MODEL = 'google/gemini-2.5-flash';
 
 export const AVAILABLE_MODELS = [
   {
-    id: 'fal-ai/flux-pro/kontext/multi',
-    label: 'FLUX.1 Kontext [pro] Multi (Default)',
-  },
-  {
-    id: 'fal-ai/flux-pro/kontext/max/multi',
-    label: 'FLUX.1 Kontext [max] Multi',
-  },
-  {
     id: 'fal-ai/nano-banana-pro/edit',
     label: 'Nano Banana Pro Edit (Migliore per volti e scene)',
   },
   {
+    id: 'fal-ai/nano-banana-2/edit',
+    label: 'Nano Banana 2 Edit (Veloce & Ottimo per volti)',
+  },
+  {
     id: 'fal-ai/flux-2-pro/edit',
     label: 'FLUX.2 [pro] Edit (Multi-riferimento)',
+  },
+  {
+    id: 'fal-ai/flux-pro/kontext/multi',
+    label: 'FLUX.1 Kontext [pro] Multi (Default classico)',
+  },
+  {
+    id: 'fal-ai/flux-pro/kontext/max/multi',
+    label: 'FLUX.1 Kontext [max] Multi',
   },
 ] as const;
 
