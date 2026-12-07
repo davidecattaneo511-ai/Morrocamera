@@ -15,11 +15,19 @@ const VISION_CHECK_MODEL = 'google/gemini-2.5-flash';
 export const AVAILABLE_MODELS = [
   {
     id: 'fal-ai/flux-pro/kontext/multi',
-    label: 'FLUX.1 Kontext [pro] Multi (Consigliato)',
+    label: 'FLUX.1 Kontext [pro] Multi (Default)',
   },
   {
     id: 'fal-ai/flux-pro/kontext/max/multi',
     label: 'FLUX.1 Kontext [max] Multi',
+  },
+  {
+    id: 'fal-ai/nano-banana-pro/edit',
+    label: 'Nano Banana Pro Edit (Migliore per volti e scene)',
+  },
+  {
+    id: 'fal-ai/flux-2-pro/edit',
+    label: 'FLUX.2 [pro] Edit (Multi-riferimento)',
   },
 ] as const;
 
@@ -384,14 +392,15 @@ async function fetchOnlineMicheleMorroneRefs(maxNeeded: number): Promise<string[
   return uploadedUrls;
 }
 
-async function ensureReferenceUrls(forceOnlineSearch = false): Promise<string[]> {
+async function ensureReferenceUrls(allowOnlineFallback = true): Promise<string[]> {
   const localUrls = await fetchLocalReferenceUrls();
 
-  if (localUrls.length >= 3 && !forceOnlineSearch) {
+  // If the user provided local ref1..ref3, use them directly without diluting with random online crops
+  if (localUrls.length >= 3 || !allowOnlineFallback) {
     return localUrls.slice(0, 3);
   }
 
-  const needed = forceOnlineSearch ? Math.max(2, 3 - localUrls.length) : 3 - localUrls.length;
+  const needed = 3 - localUrls.length;
   const onlineUrls = await fetchOnlineMicheleMorroneRefs(needed);
 
   const combined = [...localUrls];
@@ -572,10 +581,10 @@ async function runVisionQualityCheck(
       'Image 2 is the edited result.',
       refUrl ? 'Image 3 is the reference portrait of the man who had to be added.' : '',
       'Check ALL of the following criteria for Image 2:',
-      '1) Image 2 MUST be ONE single continuous uncropped photograph — NOT a collage, NOT a split-screen, NOT a grid of rectangles.',
-      '2) The added man MUST appear ONLY ONCE (not duplicated), with realistic human body proportions and realistic lighting matching the scene.',
-      '3) If Image 1 had people, he should be placed naturally beside them (e.g. posing or hand on shoulder) and the original people faces from Image 1 MUST remain preserved and recognizable.',
-      '4) If Image 1 was an empty space, he should be placed realistically inside the environment.',
+      '1) Image 2 MUST be ONE single continuous photograph — NOT a collage, NOT a split-screen, NOT a multi-panel grid.',
+      '2) If Image 1 contained any original people, those original people MUST STILL be present with their ORIGINAL faces unchanged — FAIL immediately if an original person face was replaced or face-swapped with Image 3!',
+      '3) The added man from Image 3 MUST appear as a SEPARATE person ONLY ONCE (not duplicated), with realistic human body proportions and matching lighting.',
+      '4) If Image 1 was an empty space, he must be placed realistically inside the environment.',
       'Reply ONLY with compact JSON: {"pass": true, "reason": "ok"} or {"pass": false, "reason": "short issue"}',
     ]
       .filter(Boolean)
@@ -702,6 +711,36 @@ export async function verifyApiKey(
   }
 }
 
+function buildModelInput(
+  model: string,
+  prompt: string,
+  imageUrls: string[]
+): Record<string, unknown> {
+  if (model.includes('flux-2')) {
+    return {
+      prompt,
+      image_urls: imageUrls,
+      image_size: 'auto',
+      output_format: 'jpeg',
+      safety_tolerance: '5',
+    };
+  }
+  if (model.includes('nano-banana')) {
+    return {
+      prompt,
+      image_urls: imageUrls,
+      aspect_ratio: 'auto',
+      output_format: 'jpeg',
+      safety_tolerance: '6',
+    };
+  }
+  return {
+    prompt,
+    image_urls: imageUrls,
+    safety_tolerance: '6',
+  };
+}
+
 export async function developPhoto(photoId: string): Promise<void> {
   const photo = await getPhoto(photoId);
   if (!photo) return;
@@ -730,26 +769,19 @@ export async function developPhoto(photoId: string): Promise<void> {
     });
 
     const originalFile = dataUrlToFile(photo.originalDataUrl, `${photo.id}.jpg`);
-    const [{ aspectRatio, numericRatio }, userPhotoUrl, initialRefs] =
-      await Promise.all([
-        getClosestAspectRatio(photo.originalDataUrl),
-        fal.storage.upload(originalFile),
-        ensureReferenceUrls(false),
-      ]);
+    const [{ numericRatio }, userPhotoUrl, activeRefs] = await Promise.all([
+      getClosestAspectRatio(photo.originalDataUrl),
+      fal.storage.upload(originalFile),
+      ensureReferenceUrls(true),
+    ]);
 
     const model = getSelectedModel();
-    let activeRefs = initialRefs;
     let lastValidDataUrl: string | null = null;
     let lastCheckReason = '';
 
     for (let attempt = 1; attempt <= MAX_DEV_ATTEMPTS; attempt++) {
       if (attempt > 1) {
         currentPrompt = getRandomPrompt(currentPrompt);
-        // Enrich references via online Michele Morrone lookup on retry
-        const enrichedRefs = await ensureReferenceUrls(true);
-        if (enrichedRefs.length > 0) {
-          activeRefs = enrichedRefs;
-        }
       }
 
       await updatePhoto(photoId, {
@@ -758,13 +790,15 @@ export async function developPhoto(photoId: string): Promise<void> {
         promptUsed: currentPrompt,
       });
 
+      const isKontext = model.includes('kontext');
+      const modelImages = isKontext
+        ? [userPhotoUrl, activeRefs[(attempt - 1) % activeRefs.length]].filter(
+            Boolean
+          )
+        : [userPhotoUrl, ...activeRefs];
+
       const result = await fal.subscribe(model, {
-        input: {
-          prompt: currentPrompt,
-          image_urls: [userPhotoUrl, ...activeRefs],
-          aspect_ratio: aspectRatio,
-          safety_tolerance: '6',
-        } as Record<string, unknown>,
+        input: buildModelInput(model, currentPrompt, modelImages),
       });
 
       const data = result.data as {
