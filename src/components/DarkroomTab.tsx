@@ -32,7 +32,11 @@ function loadRevealedIds(): Set<string> {
 }
 
 function saveRevealedIds(ids: Set<string>): void {
-  localStorage.setItem(REVEALED_STORAGE_KEY, JSON.stringify([...ids]));
+  try {
+    localStorage.setItem(REVEALED_STORAGE_KEY, JSON.stringify([...ids]));
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
 }
 
 function formatCountdown(msRemaining: number): string {

@@ -24,6 +24,30 @@ const REFERENCE_PATHS = [
   './references/ref3.jpg',
 ] as const;
 
+function safeGetStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
+function safeRemoveStorage(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
 /**
  * Checks window.location.hash for #key=... on app load, persists it to localStorage,
  * and strips the hash from the URL immediately via history.replaceState.
@@ -41,47 +65,51 @@ export function initApiKeyFromHash(): string | null {
   const keyFromHash = params.get('key')?.trim();
 
   if (keyFromHash) {
-    localStorage.setItem(FAL_API_KEY_STORAGE, keyFromHash);
+    safeSetStorage(FAL_API_KEY_STORAGE, keyFromHash);
   }
 
   // Clean URL hash immediately without reloading
-  window.history.replaceState(
-    null,
-    '',
-    window.location.pathname + window.location.search
-  );
+  try {
+    window.history.replaceState(
+      null,
+      '',
+      window.location.pathname + window.location.search
+    );
+  } catch {
+    // Ignore history errors
+  }
 
   return getApiKey();
 }
 
 export function getApiKey(): string {
-  return localStorage.getItem(FAL_API_KEY_STORAGE)?.trim() ?? '';
+  return safeGetStorage(FAL_API_KEY_STORAGE)?.trim() ?? '';
 }
 
 export function setApiKey(key: string): void {
   const trimmed = key.trim();
   if (trimmed) {
-    localStorage.setItem(FAL_API_KEY_STORAGE, trimmed);
+    safeSetStorage(FAL_API_KEY_STORAGE, trimmed);
   } else {
-    localStorage.removeItem(FAL_API_KEY_STORAGE);
+    safeRemoveStorage(FAL_API_KEY_STORAGE);
   }
 }
 
 export function getSelectedModel(): string {
-  return localStorage.getItem(FAL_MODEL_STORAGE)?.trim() || DEFAULT_FAL_MODEL;
+  return safeGetStorage(FAL_MODEL_STORAGE)?.trim() || DEFAULT_FAL_MODEL;
 }
 
 export function setSelectedModel(model: string): void {
   const trimmed = model.trim();
   if (trimmed) {
-    localStorage.setItem(FAL_MODEL_STORAGE, trimmed);
+    safeSetStorage(FAL_MODEL_STORAGE, trimmed);
   } else {
-    localStorage.setItem(FAL_MODEL_STORAGE, DEFAULT_FAL_MODEL);
+    safeSetStorage(FAL_MODEL_STORAGE, DEFAULT_FAL_MODEL);
   }
 }
 
 export function clearReferenceCache(): void {
-  localStorage.removeItem(FAL_REF_CACHE_STORAGE);
+  safeRemoveStorage(FAL_REF_CACHE_STORAGE);
 }
 
 function dataUrlToFile(dataUrl: string, filename: string): File {
@@ -126,7 +154,7 @@ function readRefCache(): Record<string, string> {
 }
 
 function writeRefCache(cache: Record<string, string>): void {
-  localStorage.setItem(FAL_REF_CACHE_STORAGE, JSON.stringify(cache));
+  safeSetStorage(FAL_REF_CACHE_STORAGE, JSON.stringify(cache));
 }
 
 async function ensureReferenceUrls(): Promise<string[]> {
