@@ -224,8 +224,9 @@ export function DarkroomTab({ photos, onRetry, onDelete }: DarkroomTabProps) {
                             <p className="font-mono text-xs uppercase tracking-widest text-red-300">
                               Sviluppo Interrotto
                             </p>
-                            <p className="text-[11px] text-neutral-400">
-                              Controlla la chiave API o la connessione e riprova.
+                            <p className="text-[11px] text-neutral-300 max-w-xs break-words">
+                              {photo.errorMessage ||
+                                'Controlla la chiave API o la connessione e riprova.'}
                             </p>
                           </div>
                           <button

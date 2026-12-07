@@ -1,4 +1,4 @@
-import { fal } from '@fal-ai/client';
+import { ApiError, ValidationError, fal } from '@fal-ai/client';
 import { getPhoto, updatePhoto } from './db';
 import { getRandomPrompt } from './prompts';
 
@@ -48,6 +48,33 @@ function safeRemoveStorage(key: string): void {
   }
 }
 
+export function normalizeApiKey(raw: string): string {
+  let cleaned = raw.trim();
+  // Strip accidental surrounding quotes
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  // Strip accidental FAL_KEY= prefix
+  if (/^FAL_KEY\s*=/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^FAL_KEY\s*=\s*/i, '').trim();
+  }
+  // Strip quotes again if they followed FAL_KEY="..."
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  // Strip accidental "Key " or "Bearer " auth header prefix
+  if (/^(Key|Bearer)\s+/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^(Key|Bearer)\s+/i, '').trim();
+  }
+  return cleaned;
+}
+
 /**
  * Checks window.location.hash for #key=... on app load, persists it to localStorage,
  * and strips the hash from the URL immediately via history.replaceState.
@@ -62,7 +89,7 @@ export function initApiKeyFromHash(): string | null {
 
   const rawParams = hash.startsWith('#') ? hash.slice(1) : hash;
   const params = new URLSearchParams(rawParams);
-  const keyFromHash = params.get('key')?.trim();
+  const keyFromHash = normalizeApiKey(params.get('key') ?? '');
 
   if (keyFromHash) {
     safeSetStorage(FAL_API_KEY_STORAGE, keyFromHash);
@@ -83,13 +110,13 @@ export function initApiKeyFromHash(): string | null {
 }
 
 export function getApiKey(): string {
-  return safeGetStorage(FAL_API_KEY_STORAGE)?.trim() ?? '';
+  return normalizeApiKey(safeGetStorage(FAL_API_KEY_STORAGE) ?? '');
 }
 
 export function setApiKey(key: string): void {
-  const trimmed = key.trim();
-  if (trimmed) {
-    safeSetStorage(FAL_API_KEY_STORAGE, trimmed);
+  const cleaned = normalizeApiKey(key);
+  if (cleaned) {
+    safeSetStorage(FAL_API_KEY_STORAGE, cleaned);
   } else {
     safeRemoveStorage(FAL_API_KEY_STORAGE);
   }
@@ -198,21 +225,118 @@ async function ensureReferenceUrls(): Promise<string[]> {
   return urls;
 }
 
+export function formatFalError(err: unknown): string {
+  if (err instanceof ValidationError) {
+    const first = err.fieldErrors?.[0]?.msg;
+    return first ? `Errore parametri (422): ${first}` : `Errore parametri (422): ${err.message}`;
+  }
+  if (err instanceof ApiError) {
+    const detail =
+      typeof err.body?.detail === 'string'
+        ? err.body.detail
+        : typeof err.body?.message === 'string'
+          ? err.body.message
+          : err.message;
+    if (err.status === 401) {
+      return `Chiave API rifiutata da Fal.ai (401): ${detail}`;
+    }
+    if (err.status === 403) {
+      return `Accesso negato o crediti esauriti su Fal.ai (403): ${detail}`;
+    }
+    return `Errore Fal.ai (${err.status}): ${detail}`;
+  }
+  if (err instanceof Error) {
+    return err.message;
+  }
+  return 'Errore sconosciuto durante lo sviluppo';
+}
+
+export async function verifyApiKey(
+  rawKey: string
+): Promise<{ ok: boolean; message: string }> {
+  const key = normalizeApiKey(rawKey);
+  if (!key) {
+    return { ok: false, message: 'Inserisci prima una chiave API.' };
+  }
+  if (!key.includes(':')) {
+    return {
+      ok: false,
+      message: 'Formato non valido: una chiave Fal.ai deve contenere ":" (es. id:secret).',
+    };
+  }
+
+  try {
+    const response = await fetch(
+      'https://rest.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Key ${key}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          content_type: 'image/jpeg',
+          file_name: 'verify.jpg',
+        }),
+      }
+    );
+
+    if (response.ok) {
+      return { ok: true, message: 'Chiave verificata e accettata da Fal.ai!' };
+    }
+
+    let detail = response.statusText;
+    try {
+      const json = (await response.json()) as { detail?: string; message?: string };
+      detail = json.detail || json.message || detail;
+    } catch {
+      // Ignore JSON parse errors
+    }
+
+    if (response.status === 401) {
+      return { ok: false, message: `Chiave non valida (401): ${detail}` };
+    }
+    if (response.status === 403) {
+      return {
+        ok: false,
+        message: `Chiave riconosciuta ma bloccata / crediti esauriti (403): ${detail}`,
+      };
+    }
+    return { ok: false, message: `Risposta Fal.ai (${response.status}): ${detail}` };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `Errore di rete nella verifica: ${err instanceof Error ? err.message : 'connessione fallita'}`,
+    };
+  }
+}
+
 export async function developPhoto(photoId: string): Promise<void> {
   const photo = await getPhoto(photoId);
   if (!photo) return;
 
   const apiKey = getApiKey();
   if (!apiKey) {
-    await updatePhoto(photoId, { status: 'failed' });
+    await updatePhoto(photoId, {
+      status: 'failed',
+      errorMessage: 'Chiave API Fal.ai mancante nelle Impostazioni.',
+    });
     return;
   }
 
   const prompt = photo.promptUsed || getRandomPrompt();
-  await updatePhoto(photoId, { status: 'processing', promptUsed: prompt });
+  await updatePhoto(photoId, {
+    status: 'processing',
+    promptUsed: prompt,
+    errorMessage: undefined,
+  });
 
   try {
-    fal.config({ credentials: apiKey });
+    fal.config({
+      credentials: apiKey,
+      suppressLocalCredentialsWarning: true,
+    });
 
     const originalFile = dataUrlToFile(photo.originalDataUrl, `${photo.id}.jpg`);
     const [userPhotoUrl, refUrls] = await Promise.all([
@@ -250,9 +374,13 @@ export async function developPhoto(photoId: string): Promise<void> {
       developedDataUrl,
       status: 'ready',
       promptUsed: prompt,
+      errorMessage: undefined,
     });
   } catch (err) {
     console.error('[Pellicola Segreta] Errore sviluppo:', err);
-    await updatePhoto(photoId, { status: 'failed' });
+    await updatePhoto(photoId, {
+      status: 'failed',
+      errorMessage: formatFalError(err),
+    });
   }
 }

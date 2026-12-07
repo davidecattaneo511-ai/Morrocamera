@@ -8,6 +8,7 @@ export interface PhotoRecord {
   createdAt: number;
   revealAt: number;
   promptUsed: string;
+  errorMessage?: string;
 }
 
 const DB_NAME = 'pellicola-segreta-db';

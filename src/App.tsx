@@ -102,8 +102,10 @@ export function App() {
   }, []);
 
   const handleConfigSaved = useCallback(() => {
-    setHasApiKey(Boolean(getApiKey()));
-  }, []);
+    const valid = Boolean(getApiKey());
+    setHasApiKey(valid);
+    showToast(valid ? 'Chiave API salvata!' : 'Chiave API rimossa');
+  }, [showToast]);
 
   const readyToRevealCount = photos.filter(
     (p) => p.status === 'ready' && Date.now() >= p.revealAt
