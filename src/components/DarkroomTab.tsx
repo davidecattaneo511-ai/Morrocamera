@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Download,
   Film,
@@ -8,18 +8,24 @@ import {
   AlertTriangle,
   Frame,
   Share2,
+  Unlock,
+  Smartphone,
 } from 'lucide-react';
 import type { PhotoRecord } from '../lib/db';
 import { applyKodakGoldFilter } from '../lib/filmFilter';
+import { playUnlockSound } from '../lib/shutterAudio';
 
 interface DarkroomTabProps {
   photos: PhotoRecord[];
   maxShots: number;
   onRetry: (photoId: string) => void;
   onDelete: (photoId: string) => void;
+  onNotify: (msg: string) => void;
 }
 
 const POLAROID_PREF_KEY = 'pellicola_polaroid_frame_v1';
+const UNLOCKED_IDS_KEY = 'pellicola_unlocked_ids_v1';
+const POLAROID_DEVELOP_DURATION_MS = 30 * 1000;
 
 function readPolaroidPref(): boolean {
   try {
@@ -33,6 +39,25 @@ function readPolaroidPref(): boolean {
 function savePolaroidPref(enabled: boolean): void {
   try {
     localStorage.setItem(POLAROID_PREF_KEY, String(enabled));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function readUnlockedIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(UNLOCKED_IDS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed as string[]) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveUnlockedIds(ids: Set<string>): void {
+  try {
+    localStorage.setItem(UNLOCKED_IDS_KEY, JSON.stringify([...ids]));
   } catch {
     // Ignore storage errors
   }
@@ -58,29 +83,249 @@ function dataUrlToBlob(dataUrl: string): Blob {
   return new Blob([bytes], { type: mime });
 }
 
+async function requestMotionPermissionIfNeeded(): Promise<void> {
+  try {
+    const DME = window.DeviceMotionEvent as unknown as {
+      requestPermission?: () => Promise<'granted' | 'denied'>;
+    };
+    if (typeof DME?.requestPermission === 'function') {
+      await DME.requestPermission();
+    }
+    const DOE = window.DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<'granted' | 'denied'>;
+    };
+    if (typeof DOE?.requestPermission === 'function') {
+      await DOE.requestPermission();
+    }
+  } catch {
+    // Permission declined or unsupported; normal 30s reveal still works smoothly
+  }
+}
+
 export function DarkroomTab({
   photos,
   maxShots,
   onRetry,
   onDelete,
+  onNotify,
 }: DarkroomTabProps) {
   const [now, setNow] = useState(() => Date.now());
   const [polaroidFrame, setPolaroidFrame] = useState<boolean>(() => readPolaroidPref());
-  const [filteredImages, setFilteredImages] = useState<Record<string, string>>({});
-  const [filteringKeys, setFilteringKeys] = useState<Record<string, boolean>>({});
+
+  // Fully completed (100%) Polaroids persisted in localStorage
+  const [completedIds, setCompletedIds] = useState<Set<string>>(() => readUnlockedIds());
+  // Actively developing Polaroids (0 -> 1 over 30s, accelerated by gyro/motion shake)
+  const [developingProgress, setDevelopingProgress] = useState<Record<string, number>>({});
+  const [shakeBoostFlash, setShakeBoostFlash] = useState(false);
+
+  // Algorithmic vintage-filtered preview images (frame-less, so white Polaroid border stays crisp around black reveal)
+  const [vintageImages, setVintageImages] = useState<Record<string, string>>({});
+  const [filteringIds, setFilteringIds] = useState<Record<string, boolean>>({});
+  const [savingId, setSavingId] = useState<string | null>(null);
+
+  const lastShakeAtRef = useRef(0);
+  const lastOrientationRef = useRef<{ alpha: number; beta: number; gamma: number } | null>(
+    null
+  );
+  const lastAccelRef = useRef<{ x: number; y: number; z: number } | null>(null);
+
+  const isMobileDevice =
+    typeof navigator !== 'undefined' &&
+    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
   const canNativeShare =
     typeof navigator !== 'undefined' &&
     typeof navigator.share === 'function' &&
     typeof navigator.canShare === 'function';
 
-  // Live 1s countdown clock
+  // Live 1s countdown clock for locked frames
   useEffect(() => {
     const interval = setInterval(() => {
       setNow(Date.now());
     }, 1000);
     return () => clearInterval(interval);
   }, []);
+
+  // Automatically apply algorithmic vintage grain + bloom + vintage lights AFTER AI generation finishes
+  useEffect(() => {
+    photos.forEach((photo) => {
+      if (
+        photo.status === 'ready' &&
+        photo.developedDataUrl &&
+        !vintageImages[photo.id] &&
+        !filteringIds[photo.id]
+      ) {
+        setFilteringIds((prev) => ({ ...prev, [photo.id]: true }));
+        applyKodakGoldFilter(photo.developedDataUrl, { polaroidFrame: false })
+          .then((filtered) => {
+            setVintageImages((prev) => ({ ...prev, [photo.id]: filtered }));
+          })
+          .catch(() => {
+            if (photo.developedDataUrl) {
+              setVintageImages((prev) => ({
+                ...prev,
+                [photo.id]: photo.developedDataUrl!,
+              }));
+            }
+          })
+          .finally(() => {
+            setFilteringIds((prev) => ({ ...prev, [photo.id]: false }));
+          });
+      }
+    });
+  }, [photos, vintageImages, filteringIds]);
+
+  const activeDevelopingIds = Object.keys(developingProgress).filter(
+    (id) => developingProgress[id] < 1 && !completedIds.has(id)
+  );
+  const hasActiveDeveloping = activeDevelopingIds.length > 0;
+
+  // Base 30-second Polaroid chemical reveal progression (from black 0 -> 1)
+  useEffect(() => {
+    if (!hasActiveDeveloping) return;
+
+    const tickMs = 100;
+    const step = tickMs / POLAROID_DEVELOP_DURATION_MS;
+
+    const timer = setInterval(() => {
+      setDevelopingProgress((prev) => {
+        let changed = false;
+        const next: Record<string, number> = { ...prev };
+        const newlyCompleted: string[] = [];
+
+        for (const id of Object.keys(next)) {
+          if (next[id] < 1) {
+            changed = true;
+            const updated = Math.min(1, next[id] + step);
+            next[id] = updated;
+            if (updated >= 1) {
+              newlyCompleted.push(id);
+            }
+          }
+        }
+
+        if (newlyCompleted.length > 0) {
+          setCompletedIds((prevCompleted) => {
+            const merged = new Set(prevCompleted);
+            newlyCompleted.forEach((id) => merged.add(id));
+            saveUnlockedIds(merged);
+            return merged;
+          });
+        }
+
+        return changed ? next : prev;
+      });
+    }, tickMs);
+
+    return () => clearInterval(timer);
+  }, [hasActiveDeveloping]);
+
+  const applyShakeBoost = () => {
+    const timestamp = Date.now();
+    if (timestamp - lastShakeAtRef.current < 150) return;
+    lastShakeAtRef.current = timestamp;
+
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(15);
+    }
+
+    setShakeBoostFlash(true);
+    setTimeout(() => setShakeBoostFlash(false), 260);
+
+    setDevelopingProgress((prev) => {
+      const next: Record<string, number> = { ...prev };
+      const newlyCompleted: string[] = [];
+
+      for (const id of Object.keys(next)) {
+        if (next[id] < 1) {
+          const updated = Math.min(1, next[id] + 0.045);
+          next[id] = updated;
+          if (updated >= 1) {
+            newlyCompleted.push(id);
+          }
+        }
+      }
+
+      if (newlyCompleted.length > 0) {
+        setCompletedIds((prevCompleted) => {
+          const merged = new Set(prevCompleted);
+          newlyCompleted.forEach((id) => merged.add(id));
+          saveUnlockedIds(merged);
+          return merged;
+        });
+      }
+
+      return next;
+    });
+  };
+
+  // Gyroscope (rotationRate / deviceorientation) & Accelerometer shake listener during 30s reveal
+  useEffect(() => {
+    if (!hasActiveDeveloping) {
+      lastOrientationRef.current = null;
+      lastAccelRef.current = null;
+      return;
+    }
+
+    const handleDeviceMotion = (event: DeviceMotionEvent) => {
+      // 1. Gyroscope angular velocity (deg/s)
+      const rot = event.rotationRate;
+      if (rot) {
+        const rotMagnitude =
+          Math.abs(rot.alpha ?? 0) +
+          Math.abs(rot.beta ?? 0) +
+          Math.abs(rot.gamma ?? 0);
+        if (rotMagnitude > 110) {
+          applyShakeBoost();
+          return;
+        }
+      }
+
+      // 2. Accelerometer delta
+      const acc = event.acceleration ?? event.accelerationIncludingGravity;
+      if (acc && acc.x !== null && acc.y !== null && acc.z !== null) {
+        const prev = lastAccelRef.current;
+        if (prev) {
+          const delta =
+            Math.abs(acc.x - prev.x) +
+            Math.abs(acc.y - prev.y) +
+            Math.abs(acc.z - prev.z);
+          if (delta > 6.5) {
+            applyShakeBoost();
+          }
+        }
+        lastAccelRef.current = { x: acc.x, y: acc.y, z: acc.z };
+      }
+    };
+
+    const handleDeviceOrientation = (event: DeviceOrientationEvent) => {
+      if (event.alpha === null || event.beta === null || event.gamma === null) return;
+      const prev = lastOrientationRef.current;
+      if (prev) {
+        const dAlpha = Math.abs(event.alpha - prev.alpha);
+        const dBeta = Math.abs(event.beta - prev.beta);
+        const dGamma = Math.abs(event.gamma - prev.gamma);
+        // Handle 360->0 wrap on alpha gently
+        const wrappedAlpha = dAlpha > 180 ? 360 - dAlpha : dAlpha;
+        if (wrappedAlpha + dBeta + dGamma > 14) {
+          applyShakeBoost();
+        }
+      }
+      lastOrientationRef.current = {
+        alpha: event.alpha,
+        beta: event.beta,
+        gamma: event.gamma,
+      };
+    };
+
+    window.addEventListener('devicemotion', handleDeviceMotion);
+    window.addEventListener('deviceorientation', handleDeviceOrientation);
+
+    return () => {
+      window.removeEventListener('devicemotion', handleDeviceMotion);
+      window.removeEventListener('deviceorientation', handleDeviceOrientation);
+    };
+  }, [hasActiveDeveloping]);
 
   const togglePolaroidFrame = () => {
     setPolaroidFrame((prev) => {
@@ -90,87 +335,87 @@ export function DarkroomTab({
     });
   };
 
-  // Automatically bake vintage film filter + optional Polaroid border once unlocked & ready
-  useEffect(() => {
-    photos.forEach((photo, index) => {
-      const unlocked = now >= photo.revealAt;
-      const cacheKey = `${photo.id}:${polaroidFrame ? 'polaroid' : 'plain'}`;
-
-      if (
-        unlocked &&
-        photo.status === 'ready' &&
-        photo.developedDataUrl &&
-        !filteredImages[cacheKey] &&
-        !filteringKeys[cacheKey]
-      ) {
-        const expNumber = String(photos.length - index).padStart(2, '0');
-        const dateStr = new Date(photo.createdAt).toLocaleDateString('it-IT', {
-          day: '2-digit',
-          month: '2-digit',
-          year: '2-digit',
-        });
-
-        setFilteringKeys((prev) => ({ ...prev, [cacheKey]: true }));
-        applyKodakGoldFilter(photo.developedDataUrl, {
-          polaroidFrame,
-          caption: `PELLICOLA SEGRETA • EXP ${expNumber} • ${dateStr}`,
-        })
-          .then((filtered) => {
-            setFilteredImages((prev) => ({ ...prev, [cacheKey]: filtered }));
-          })
-          .catch(() => {
-            if (photo.developedDataUrl) {
-              setFilteredImages((prev) => ({
-                ...prev,
-                [cacheKey]: photo.developedDataUrl!,
-              }));
-            }
-          })
-          .finally(() => {
-            setFilteringKeys((prev) => ({ ...prev, [cacheKey]: false }));
-          });
-      }
-    });
-  }, [photos, now, polaroidFrame, filteredImages, filteringKeys]);
-
-  const getDisplayImage = (photo: PhotoRecord): string | undefined => {
-    const cacheKey = `${photo.id}:${polaroidFrame ? 'polaroid' : 'plain'}`;
-    return filteredImages[cacheKey];
+  const handleUnlockPolaroid = async (photo: PhotoRecord) => {
+    await requestMotionPermissionIfNeeded();
+    playUnlockSound();
+    setDevelopingProgress((prev) => ({
+      ...prev,
+      [photo.id]: 0.01,
+    }));
   };
 
-  const handleDownload = (photo: PhotoRecord, expNumber: string) => {
-    const src = getDisplayImage(photo) || photo.developedDataUrl;
-    if (!src) return;
+  const buildExportDataUrl = async (
+    photo: PhotoRecord,
+    expNumber: string
+  ): Promise<string | null> => {
+    if (!photo.developedDataUrl) return null;
+    if (!polaroidFrame && vintageImages[photo.id]) {
+      return vintageImages[photo.id];
+    }
+    const dateStr = new Date(photo.createdAt).toLocaleDateString('it-IT', {
+      day: '2-digit',
+      month: '2-digit',
+      year: '2-digit',
+    });
+    return applyKodakGoldFilter(photo.developedDataUrl, {
+      polaroidFrame,
+      caption: `PELLICOLA SEGRETA • EXP ${expNumber} • ${dateStr}`,
+    });
+  };
+
+  const triggerFileDownload = (dataUrl: string, filename: string) => {
     const link = document.createElement('a');
-    link.href = src;
-    link.download = `pellicola-segreta-EXP${expNumber}${
-      polaroidFrame ? '-polaroid' : ''
-    }.jpg`;
+    link.href = dataUrl;
+    link.download = filename;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
   };
 
-  const handleShare = async (photo: PhotoRecord, expNumber: string) => {
-    const src = getDisplayImage(photo) || photo.developedDataUrl;
-    if (!src) return;
+  const handleSaveToGallery = async (photo: PhotoRecord, expNumber: string) => {
+    setSavingId(photo.id);
     try {
-      const blob = dataUrlToBlob(src);
-      const file = new File(
-        [blob],
-        `pellicola-segreta-EXP${expNumber}${polaroidFrame ? '-polaroid' : ''}.jpg`,
-        { type: 'image/jpeg' }
-      );
-      if (navigator.canShare?.({ files: [file] })) {
-        await navigator.share({
-          files: [file],
-          title: `Pellicola Segreta EXP ${expNumber}`,
-        });
-      } else {
-        handleDownload(photo, expNumber);
+      const exportUrl = await buildExportDataUrl(photo, expNumber);
+      if (!exportUrl) return;
+
+      const filename = `pellicola-segreta-EXP${expNumber}${
+        polaroidFrame ? '-polaroid' : ''
+      }.jpg`;
+
+      // On mobile (iOS/Android), Web Share API lets the user tap "Salva immagine" directly into Camera Roll / Gallery
+      if (isMobileDevice && canNativeShare) {
+        const blob = dataUrlToBlob(exportUrl);
+        const file = new File([blob], filename, { type: 'image/jpeg' });
+        if (navigator.canShare?.({ files: [file] })) {
+          await navigator.share({
+            files: [file],
+            title: `Pellicola Segreta EXP ${expNumber}`,
+          });
+          return;
+        }
       }
+
+      triggerFileDownload(exportUrl, filename);
+      onNotify('Foto salvata nei download!');
     } catch {
-      // User cancelled share or share failed
+      // User cancelled share or fallback to direct download
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const handleDirectDownload = async (photo: PhotoRecord, expNumber: string) => {
+    setSavingId(photo.id);
+    try {
+      const exportUrl = await buildExportDataUrl(photo, expNumber);
+      if (!exportUrl) return;
+      const filename = `pellicola-segreta-EXP${expNumber}${
+        polaroidFrame ? '-polaroid' : ''
+      }.jpg`;
+      triggerFileDownload(exportUrl, filename);
+      onNotify('File JPG scaricato!');
+    } finally {
+      setSavingId(null);
     }
   };
 
@@ -185,8 +430,8 @@ export function DarkroomTab({
             Rullino Vuoto (0/{maxShots})
           </h2>
           <p className="text-xs text-neutral-500 leading-relaxed">
-            Torna nella scheda Fotocamera per scattare la prima foto. Ogni scatto maturerà in
-            Camera Oscura e si rivelerà gradualmente come una Polaroid.
+            Torna nella scheda Fotocamera per scattare la prima foto. Dopo 1 minuto potrai
+            sbloccarla e scuotere il telefono per svilupparla come una vera Polaroid.
           </p>
         </div>
       </div>
@@ -227,9 +472,20 @@ export function DarkroomTab({
           const isLocked = remainingMs > 0;
           const isFailed = photo.status === 'failed';
           const isReady = photo.status === 'ready' && Boolean(photo.developedDataUrl);
-          const displayImage = getDisplayImage(photo);
-          const isPolaroidReady = !isLocked && isReady && Boolean(displayImage);
+          const vintagePreview = vintageImages[photo.id];
           const attemptLabel = `tentativo ${photo.attempts ?? 1}/3`;
+
+          const isCompleted = completedIds.has(photo.id);
+          const devProgress = isCompleted ? 1 : (developingProgress[photo.id] ?? 0);
+          const isActivelyDeveloping = !isCompleted && devProgress > 0 && devProgress < 1;
+          const isUnlockedAndVisible = !isLocked && isReady && (isCompleted || devProgress > 0);
+          const canUnlockNow = !isLocked && isReady && !isUnlockedAndVisible;
+
+          const dateLabel = new Date(photo.createdAt).toLocaleDateString('it-IT', {
+            day: '2-digit',
+            month: '2-digit',
+            year: '2-digit',
+          });
 
           return (
             <article
@@ -262,28 +518,86 @@ export function DarkroomTab({
 
               {/* Frame Viewport */}
               <div
-                className={`relative w-full bg-[#090909] overflow-hidden ${
-                  isPolaroidReady && polaroidFrame ? 'p-3 bg-[#1a1816]' : 'aspect-[3/4]'
+                className={`relative w-full overflow-hidden ${
+                  isUnlockedAndVisible && polaroidFrame
+                    ? 'p-3.5 bg-[#1b1917]'
+                    : 'aspect-[3/4] bg-[#090909]'
                 }`}
               >
-                {isPolaroidReady ? (
-                  /* Polaroid base layer + gradual chemical opacity fade-in */
-                  <div className="relative w-full h-full bg-[#11100e] rounded-sm overflow-hidden shadow-inner">
-                    <div className="absolute inset-0 flex items-center justify-center">
-                      <span className="font-mono text-[10px] uppercase tracking-widest text-neutral-700">
-                        Emulsione Polaroid...
-                      </span>
+                {isUnlockedAndVisible && vintagePreview ? (
+                  <div
+                    className={
+                      polaroidFrame
+                        ? 'polaroid-paper p-3 pb-5 rounded-sm shadow-[0_12px_30px_rgba(0,0,0,0.65)] border border-black/10'
+                        : 'relative w-full h-full'
+                    }
+                  >
+                    {/* Pure chemical black Polaroid window -> image emerges slowly from black */}
+                    <div className="relative aspect-[3/4] w-full bg-[#060605] overflow-hidden border border-black/20">
+                      <img
+                        src={vintagePreview}
+                        alt={`Pellicola EXP ${expNumber}`}
+                        style={{
+                          opacity: devProgress,
+                          filter:
+                            devProgress >= 1
+                              ? 'none'
+                              : `brightness(${0.18 + 0.82 * devProgress}) contrast(${
+                                  0.75 + 0.25 * devProgress
+                                }) saturate(${0.15 + 0.85 * devProgress}) blur(${
+                                  (1 - devProgress) * 5
+                                }px)`,
+                          transition: 'opacity 120ms linear, filter 120ms linear',
+                        }}
+                        className="w-full h-full object-cover"
+                      />
+
+                      {isActivelyDeveloping && (
+                        <div className="absolute inset-x-0 bottom-2.5 px-2.5 flex flex-col items-center gap-1.5 pointer-events-auto">
+                          <div className="w-full max-w-[220px] px-3 py-1.5 rounded-xl bg-black/75 backdrop-blur-sm border border-[#ff7800]/40 text-center space-y-1">
+                            <div className="flex items-center justify-between text-[10px] font-mono">
+                              <span className="text-neutral-200 flex items-center gap-1">
+                                <Smartphone
+                                  className={`w-3 h-3 ${
+                                    shakeBoostFlash
+                                      ? 'text-[#ff7800] scale-125'
+                                      : 'text-[#ff7800]'
+                                  } transition-transform`}
+                                />
+                                {shakeBoostFlash ? 'Scuotimento +!' : 'Scuoti per velocizzare'}
+                              </span>
+                              <span className="text-[#ff7800] font-bold tabular-nums">
+                                {Math.round(devProgress * 100)}%
+                              </span>
+                            </div>
+                            <div className="w-full h-1.5 rounded-full bg-neutral-800 overflow-hidden">
+                              <div
+                                className="h-full bg-[#ff7800] transition-all duration-100"
+                                style={{ width: `${Math.round(devProgress * 100)}%` }}
+                              />
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={applyShakeBoost}
+                            className="px-2.5 py-0.5 rounded-full bg-black/70 border border-white/15 font-mono text-[10px] text-neutral-300 hover:text-white"
+                          >
+                            Agita Polaroid
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <img
-                      src={displayImage}
-                      alt={`Pellicola EXP ${expNumber}`}
-                      className={`relative z-10 w-full animate-polaroid-develop ${
-                        polaroidFrame ? 'h-auto object-contain' : 'h-full object-cover'
-                      }`}
-                    />
+
+                    {polaroidFrame && (
+                      <div className="pt-3.5 pb-1 text-center">
+                        <p className="font-mono text-[11px] font-semibold tracking-wider text-[#2a2520]/80">
+                          PELLICOLA SEGRETA • EXP {expNumber} • {dateLabel}
+                        </p>
+                      </div>
+                    )}
                   </div>
                 ) : (
-                  /* Heavily blurred darkroom negative preview — NEVER exposes developedDataUrl before revealAt */
+                  /* Heavily blurred darkroom negative preview — NEVER exposes developedDataUrl before unlock */
                   <div className="relative w-full h-full">
                     <img
                       src={photo.originalDataUrl}
@@ -337,10 +651,27 @@ export function DarkroomTab({
                             />
                             <span className="font-mono text-[11px] text-neutral-300">
                               {photo.status === 'ready'
-                                ? 'Pronto per la rivelazione'
-                                : `Sviluppo chimico (${attemptLabel})...`}
+                                ? 'Pronta • attendi lo sblocco'
+                                : `Generazione (${attemptLabel})...`}
                             </span>
                           </div>
+                        </>
+                      ) : canUnlockNow ? (
+                        <>
+                          <div className="w-12 h-12 rounded-full bg-[#ff7800]/20 border border-[#ff7800]/60 flex items-center justify-center text-[#ff7800]">
+                            <Unlock className="w-6 h-6" />
+                          </div>
+                          <p className="font-mono text-xs uppercase tracking-widest text-neutral-200">
+                            Pellicola Pronta
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => handleUnlockPolaroid(photo)}
+                            className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-[#ff7800] hover:bg-[#ff8c24] text-black font-mono font-bold text-xs uppercase tracking-widest shadow-[0_0_25px_rgba(255,120,0,0.4)] active:scale-95 transition-all"
+                          >
+                            <Unlock className="w-4 h-4" />
+                            Sblocca Polaroid
+                          </button>
                         </>
                       ) : (
                         <>
@@ -349,8 +680,8 @@ export function DarkroomTab({
                           </div>
                           <p className="font-mono text-xs uppercase tracking-wider text-neutral-200">
                             {isReady
-                              ? 'Stampa Polaroid in corso...'
-                              : `Sviluppo chimico (${attemptLabel})...`}
+                              ? 'Applicazione filtro vintage...'
+                              : `Generazione (${attemptLabel})...`}
                           </p>
                         </>
                       )}
@@ -359,26 +690,36 @@ export function DarkroomTab({
                 )}
               </div>
 
-              {/* Bottom Film Sprocket & Action Bar */}
+              {/* Bottom Film Sprocket & Save to Gallery Bar */}
               <div className="px-3 py-2.5 bg-[#0a0a0a] border-t border-neutral-800/80 flex items-center justify-between gap-2">
-                {isPolaroidReady ? (
+                {isUnlockedAndVisible && devProgress >= 1 ? (
                   <>
                     <button
                       type="button"
-                      onClick={() => handleDownload(photo, expNumber)}
-                      className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-[#ff7800]/40 text-[#ff7800] font-mono font-semibold text-xs uppercase tracking-wider transition-colors"
+                      disabled={savingId === photo.id}
+                      onClick={() => handleSaveToGallery(photo, expNumber)}
+                      className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-[#ff7800]/50 text-[#ff7800] font-mono font-semibold text-xs uppercase tracking-wider transition-colors disabled:opacity-50"
                     >
-                      <Download className="w-4 h-4" />
-                      Salva nel Rullino
+                      {isMobileDevice && canNativeShare ? (
+                        <Share2 className="w-4 h-4" />
+                      ) : (
+                        <Download className="w-4 h-4" />
+                      )}
+                      {savingId === photo.id
+                        ? 'Preparazione...'
+                        : 'Salva in Galleria'}
                     </button>
-                    {canNativeShare && (
+
+                    {isMobileDevice && canNativeShare && (
                       <button
                         type="button"
-                        onClick={() => handleShare(photo, expNumber)}
-                        aria-label={`Condividi scatto ${expNumber}`}
-                        className="px-3 py-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-200 transition-colors"
+                        disabled={savingId === photo.id}
+                        onClick={() => handleDirectDownload(photo, expNumber)}
+                        title="Scarica file JPG"
+                        aria-label={`Scarica file EXP ${expNumber}`}
+                        className="px-3 py-2 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-300 transition-colors disabled:opacity-50"
                       >
-                        <Share2 className="w-4 h-4" />
+                        <Download className="w-4 h-4" />
                       </button>
                     )}
                   </>

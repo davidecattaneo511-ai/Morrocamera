@@ -13,14 +13,12 @@ import {
   Loader2,
 } from 'lucide-react';
 import {
-  AVAILABLE_MODELS,
-  DEFAULT_FAL_MODEL,
+  FIXED_FAL_MODEL,
+  FIXED_MODEL_LABEL,
   clearReferenceCache,
   getApiKey,
-  getSelectedModel,
   normalizeApiKey,
   setApiKey,
-  setSelectedModel,
   verifyApiKey,
 } from '../lib/falService';
 
@@ -33,7 +31,6 @@ interface SettingsModalProps {
 export function SettingsModal({ isOpen, onClose, onConfigSaved }: SettingsModalProps) {
   const [keyInput, setKeyInput] = useState('');
   const [showKey, setShowKey] = useState(false);
-  const [modelInput, setModelInput] = useState(DEFAULT_FAL_MODEL);
   const [copiedLink, setCopiedLink] = useState(false);
   const [clearedCache, setClearedCache] = useState(false);
   const [verifying, setVerifying] = useState(false);
@@ -46,7 +43,6 @@ export function SettingsModal({ isOpen, onClose, onConfigSaved }: SettingsModalP
     if (isOpen) {
       setKeyInput(getApiKey());
       setShowKey(false);
-      setModelInput(getSelectedModel());
       setCopiedLink(false);
       setClearedCache(false);
       setVerifyStatus(null);
@@ -60,7 +56,6 @@ export function SettingsModal({ isOpen, onClose, onConfigSaved }: SettingsModalP
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     setApiKey(normalizedKey);
-    setSelectedModel(modelInput);
     onConfigSaved();
     onClose();
   };
@@ -205,40 +200,15 @@ export function SettingsModal({ isOpen, onClose, onConfigSaved }: SettingsModalP
             )}
           </div>
 
-          <div className="space-y-2">
-            <label className="flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-neutral-400">
+          <div className="space-y-1.5 p-3 rounded-xl bg-[#0d0d0d] border border-neutral-800/80">
+            <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-neutral-400">
               <Cpu className="w-3.5 h-3.5 text-[#ff7800]" />
-              Modello Fal.ai
-            </label>
-            <select
-              value={
-                AVAILABLE_MODELS.some((m) => m.id === modelInput)
-                  ? modelInput
-                  : 'custom'
-              }
-              onChange={(e) => {
-                if (e.target.value !== 'custom') {
-                  setModelInput(e.target.value);
-                }
-              }}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#0d0d0d] border border-neutral-800 focus:border-[#ff7800] focus:outline-none text-sm text-neutral-100"
-            >
-              {AVAILABLE_MODELS.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-              {!AVAILABLE_MODELS.some((m) => m.id === modelInput) && (
-                <option value="custom">Personalizzato</option>
-              )}
-            </select>
-            <input
-              type="text"
-              value={modelInput}
-              onChange={(e) => setModelInput(e.target.value)}
-              placeholder={DEFAULT_FAL_MODEL}
-              className="w-full px-3.5 py-2 rounded-xl bg-[#0d0d0d] border border-neutral-800/80 focus:border-[#ff7800] focus:outline-none font-mono text-xs text-neutral-300"
-            />
+              Motore AI Attivo
+            </div>
+            <p className="text-sm font-semibold text-neutral-100">{FIXED_MODEL_LABEL}</p>
+            <p className="font-mono text-[11px] text-neutral-500">
+              {FIXED_FAL_MODEL} • ~$0.15 / scatto (1K)
+            </p>
           </div>
 
           <div className="pt-1 flex items-center justify-between border-t border-neutral-800/70">

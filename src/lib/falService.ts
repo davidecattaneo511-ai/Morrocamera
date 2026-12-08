@@ -3,37 +3,15 @@ import { getPhoto, updatePhoto } from './db';
 import { getRandomPrompt } from './prompts';
 
 export const FAL_API_KEY_STORAGE = 'fal_api_key';
-export const FAL_MODEL_STORAGE = 'fal_model';
 export const FAL_REF_CACHE_STORAGE = 'fal_reference_urls_v1';
 export const FAL_ONLINE_REF_CACHE_STORAGE = 'fal_online_ref_urls_v1';
-export const DEFAULT_FAL_MODEL = 'fal-ai/flux-pro/kontext/multi';
+export const DEFAULT_FAL_MODEL = 'fal-ai/nano-banana-pro/edit';
+export const FIXED_FAL_MODEL = DEFAULT_FAL_MODEL;
+export const FIXED_MODEL_LABEL = 'Nano Banana Pro Edit';
 
 const MAX_DEV_ATTEMPTS = 3;
 const VISION_CHECK_ENDPOINT = 'openrouter/router/vision';
 const VISION_CHECK_MODEL = 'google/gemini-2.5-flash';
-
-export const AVAILABLE_MODELS = [
-  {
-    id: 'fal-ai/nano-banana-pro/edit',
-    label: 'Nano Banana Pro Edit (Migliore per volti e scene)',
-  },
-  {
-    id: 'fal-ai/nano-banana-2/edit',
-    label: 'Nano Banana 2 Edit (Veloce & Ottimo per volti)',
-  },
-  {
-    id: 'fal-ai/flux-2-pro/edit',
-    label: 'FLUX.2 [pro] Edit (Multi-riferimento)',
-  },
-  {
-    id: 'fal-ai/flux-pro/kontext/multi',
-    label: 'FLUX.1 Kontext [pro] Multi (Default classico)',
-  },
-  {
-    id: 'fal-ai/flux-pro/kontext/max/multi',
-    label: 'FLUX.1 Kontext [max] Multi',
-  },
-] as const;
 
 const REFERENCE_PATHS = [
   './references/ref1.jpg',
@@ -147,16 +125,7 @@ export function setApiKey(key: string): void {
 }
 
 export function getSelectedModel(): string {
-  return safeGetStorage(FAL_MODEL_STORAGE)?.trim() || DEFAULT_FAL_MODEL;
-}
-
-export function setSelectedModel(model: string): void {
-  const trimmed = model.trim();
-  if (trimmed) {
-    safeSetStorage(FAL_MODEL_STORAGE, trimmed);
-  } else {
-    safeSetStorage(FAL_MODEL_STORAGE, DEFAULT_FAL_MODEL);
-  }
+  return FIXED_FAL_MODEL;
 }
 
 export function clearReferenceCache(): void {
@@ -716,31 +685,16 @@ export async function verifyApiKey(
 }
 
 function buildModelInput(
-  model: string,
+  _model: string,
   prompt: string,
   imageUrls: string[]
 ): Record<string, unknown> {
-  if (model.includes('flux-2')) {
-    return {
-      prompt,
-      image_urls: imageUrls,
-      image_size: 'auto',
-      output_format: 'jpeg',
-      safety_tolerance: '5',
-    };
-  }
-  if (model.includes('nano-banana')) {
-    return {
-      prompt,
-      image_urls: imageUrls,
-      aspect_ratio: 'auto',
-      output_format: 'jpeg',
-      safety_tolerance: '6',
-    };
-  }
   return {
     prompt,
     image_urls: imageUrls,
+    aspect_ratio: 'auto',
+    resolution: '1K',
+    output_format: 'jpeg',
     safety_tolerance: '6',
   };
 }
